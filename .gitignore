@@ -2,5 +2,7 @@ venv/
 .env
 __pycache__/
 data
+scratch/embed_cache/
+
 
 
