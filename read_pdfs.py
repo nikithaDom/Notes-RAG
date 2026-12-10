@@ -144,7 +144,8 @@ def build_prompt(question, results):
 
     prompt = f"""You are a study assistant. Answer the question using ONLY the context below.
 - Cite each source as (File: <filename>, Page: <page>) after each relevant sentence.
-- If the answer is not in the context, say exactly: "I don't know based on these notes."
+- If the context only partly answers the question, give what it supports and clearly state what is missing.
+- Say "I don't know based on these notes." only if the context has nothing relevant.
 - Do not use any outside knowledge.
 
 CONTEXT:

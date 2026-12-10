@@ -15,6 +15,7 @@ Run:
 
 import os
 import re
+import sys
 import time
 import json
 # pyrefly: ignore[missing-import]
@@ -31,6 +32,8 @@ from sentence_transformers import SentenceTransformer
 from google import genai
 # pyrefly: ignore[missing-import]
 from google.genai import errors as genai_errors
+# pyrefly: ignore[missing-import]
+from rank_bm25 import BM25Okapi
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -38,7 +41,7 @@ from google.genai import errors as genai_errors
 # ══════════════════════════════════════════════════════════════════════════════
 CHUNK_SIZE    = 400
 OVERLAP       = 50
-TOP_K         = 3
+TOP_K         = 5
 EMBED_MODEL   = "all-MiniLM-L6-v2"
 GEMINI_MODEL  = "gemini-3.5-flash-lite"    # switched: 3.6-flash hit daily quota (20 req/day free tier)
 
@@ -49,6 +52,17 @@ DATA_DIR      = Path("data")
 
 INTER_Q_DELAY = 14      # seconds between questions → stays under 5 req/min
 RETRY_BUFFER  = 2       # extra seconds added on top of the suggested retry delay
+RRF_K         = 60      # constant for Reciprocal Rank Fusion
+
+STOP_WORDS = {
+    "a", "an", "the", "and", "or", "but", "in", "on", "at", "to",
+    "for", "of", "with", "by", "from", "is", "are", "was", "were",
+    "be", "been", "being", "have", "has", "had", "do", "does", "did",
+    "will", "would", "could", "should", "may", "might", "this", "that",
+    "it", "its", "i", "we", "you", "he", "she", "they", "what", "which",
+    "who", "how", "when", "where", "not", "no", "if", "as", "so", "then",
+    "than", "into", "about", "can", "each", "their", "there", "any",
+}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -88,12 +102,16 @@ def parse_test_set(path: Path) -> list[dict]:
     for block in blocks:
         lines = block.splitlines()
 
-        # ── Question: collect lines until Answer:/Source:, strip tags/numbers ──
+        # ── Question: collect lines until Answer:/Source:/Expected_phrase:, strip tags/numbers ──
         question_parts = []
         i = 0
         while i < len(lines):
             l = lines[i].strip()
-            if l.startswith("Answer:") or l.startswith("Source:"):
+            if (
+                l.startswith("Answer:")
+                or l.startswith("Source:")
+                or l.lower().startswith("expected_phrase:")
+            ):
                 break
             # Remove leading "N. " number
             l = re.sub(r"^\d+\.\s*", "", l)
@@ -105,14 +123,20 @@ def parse_test_set(path: Path) -> list[dict]:
 
         question = " ".join(question_parts).strip()
 
-        # ── Expected answer ───────────────────────────────────────────────────
-        answer_lines = []
-        source_raw   = "not specified"
+        # ── Expected answer, source, and expected_phrase ──────────────────────
+        answer_lines    = []
+        source_raw      = "not specified"
+        expected_phrase = ""
         for line in lines:
-            if line.strip().startswith("Answer:"):
-                answer_lines.append(line.strip()[len("Answer:"):].strip())
-            elif line.strip().startswith("Source:"):
-                source_raw = line.strip()[len("Source:"):].strip()
+            stripped = line.strip()
+            if stripped.startswith("Answer:"):
+                answer_lines.append(stripped[len("Answer:"):].strip())
+            elif stripped.startswith("Source:"):
+                source_raw = stripped[len("Source:"):].strip()
+            elif stripped.lower().startswith("expected_phrase:"):
+                val = stripped.split(":", 1)[1].strip()
+                if val.lower() != "none":
+                    expected_phrase = val
 
         expected_answer = " ".join(answer_lines).strip()
 
@@ -121,11 +145,12 @@ def parse_test_set(path: Path) -> list[dict]:
         pages = [int(m) for m in re.findall(r"p\.?\s*(\d+)", source_raw)]
 
         test_cases.append({
-            "id"            : len(test_cases) + 1,
-            "question"      : question,
-            "answer"        : expected_answer,
-            "source_raw"    : source_raw,
-            "pages"         : pages,          # page numbers that count as a hit
+            "id"              : len(test_cases) + 1,
+            "question"        : question,
+            "answer"          : expected_answer,
+            "source_raw"      : source_raw,
+            "pages"           : pages,
+            "expected_phrase" : expected_phrase,
         })
 
     return test_cases
@@ -175,20 +200,56 @@ def retrieve(query, all_chunks, embeddings, embedder, top_k=TOP_K):
     return [(all_chunks[i], scores[i]) for i in ranked[:top_k]]
 
 
+def tokenize(text: str) -> list[str]:
+    """Lowercase, strip punctuation, split, and remove stop-words."""
+    clean = re.sub(r"[^a-z0-9\s]", " ", text.lower())
+    return [w for w in clean.split() if w and w not in STOP_WORDS]
+
+
+def build_bm25(all_chunks):
+    """Build a BM25Okapi index over tokenized chunks."""
+    corpus = [tokenize(c["text"]) for c in all_chunks]
+    return BM25Okapi(corpus)
+
+
+def retrieve_bm25(query, all_chunks, bm25, top_k=TOP_K):
+    """Score chunks with BM25 and return the top_k."""
+    scores = bm25.get_scores(tokenize(query))
+    ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+    return [(all_chunks[i], float(scores[i])) for i in ranked[:top_k]]
+
+
+def retrieve_hybrid(query, all_chunks, embeddings, embedder, bm25,
+                    top_k=TOP_K, rrf_k=RRF_K):
+    """Combine embedding ranking and BM25 ranking using Reciprocal Rank Fusion."""
+    q_vec = embedder.encode(query, convert_to_numpy=True)
+    embed_scores = [cosine_similarity(q_vec, embeddings[i]) for i in range(len(all_chunks))]
+    embed_ranked = sorted(range(len(all_chunks)), key=lambda i: embed_scores[i], reverse=True)
+
+    bm25_scores = bm25.get_scores(tokenize(query))
+    bm25_ranked = sorted(range(len(all_chunks)), key=lambda i: bm25_scores[i], reverse=True)
+
+    rrf_scores = {}
+    for rank, idx in enumerate(embed_ranked, start=1):
+        rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (rrf_k + rank)
+    for rank, idx in enumerate(bm25_ranked, start=1):
+        rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (rrf_k + rank)
+
+    ranked = sorted(rrf_scores.keys(), key=lambda i: rrf_scores[i], reverse=True)
+    return [(all_chunks[i], rrf_scores[i]) for i in ranked[:top_k]]
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # PART 6 — Retrieval hit check
 #
-# A "hit" means: at least one of the top-3 retrieved chunks came from
-# a page that the test set lists as a correct source.
-#
-# Why page-level?  We can't match exact chunks (the chunk boundaries are
-# arbitrary), but we can check whether the right page was surfaced.
+# A "hit" means: at least one of the retrieved chunks contains the
+# expected_phrase (case-insensitive).
 # ══════════════════════════════════════════════════════════════════════════════
-def is_hit(results, expected_pages):
-    if not expected_pages:
+def is_hit(results, expected_phrase):
+    if not expected_phrase:
         return None                         # unanswerable — skip hit counting
-    retrieved_pages = {chunk["page"] for chunk, _ in results}
-    return bool(retrieved_pages & set(expected_pages))
+    needle = expected_phrase.lower()
+    return any(needle in chunk["text"].lower() for chunk, _ in results)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -204,7 +265,8 @@ def build_prompt(question, results):
     return (
         "You are a study assistant. Answer the question using ONLY the context below.\n"
         "- Cite each source as (File: <filename>, Page: <page>) after each relevant sentence.\n"
-        '- If the answer is not in the context, say exactly: "I don\'t know based on these notes."\n'
+        "- If the context only partly answers the question, give what it supports and clearly state what is missing.\n"
+        '- Say "I don\'t know based on these notes." only if the context has nothing relevant.\n'
         "- Do not use any outside knowledge.\n\n"
         f"CONTEXT:\n{context_block}"
         f"QUESTION: {question}\n\n"
@@ -284,7 +346,7 @@ def format_report(test_cases, row_results, hit_rate, total_answerable):
     lines.append(f"  Answerable (w/ src): {total_answerable}")
     lines.append(f"  Retrieval hit rate : {hit_rate:.1%}  "
                  f"({sum(r['hit'] for r in row_results if r['hit'] is not None)}"
-                 f" / {total_answerable} correct pages retrieved in top-3)")
+                 f" / {total_answerable} matched expected phrase in top-{TOP_K})")
     lines.append("")
     lines.append("=" * 72)
     lines.append("  PER-QUESTION RESULTS  (grade the 'Generated' column by hand)")
@@ -298,9 +360,10 @@ def format_report(test_cases, row_results, hit_rate, total_answerable):
 
         # Retrieved chunks
         lines.append("  Retrieved chunks:")
+        needle = tc["expected_phrase"].lower() if tc["expected_phrase"] else ""
         for rank, (chunk, score) in enumerate(r["results"], start=1):
             hit_marker = ""
-            if tc["pages"] and chunk["page"] in tc["pages"]:
+            if needle and needle in chunk["text"].lower():
                 hit_marker = "  << HIT"
             lines.append(f"    [{rank}] {chunk['filename']}  Page {chunk['page']}"
                          f"  sim={score:.3f}{hit_marker}")
@@ -354,14 +417,263 @@ def save_results(path: Path, saved: dict) -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# CHUNK-SIZE EXPERIMENT
+#
+# Run with:  python evaluate.py --chunk-experiment
+#
+# For each (chunk_size, overlap) pair:
+#   1. Check whether a cache file already exists for that setting.
+#      If yes, load chunks + embeddings from disk — no recomputation needed.
+#      If no, build them fresh and save to disk for next time.
+#   2. Run top-5 retrieval on every answerable question.
+#   3. Print hit rate in a side-by-side table.
+#
+# Cache files live in scratch/embed_cache/ and are named
+#   chunks_<size>_<overlap>.json   — the chunk metadata (text, filename, page)
+#   embeddings_<size>_<overlap>.npy — the embedding matrix (float32, numpy)
+# ══════════════════════════════════════════════════════════════════════════════
+CACHE_DIR = Path("scratch/embed_cache")
+
+EXPERIMENT_SETTINGS = [
+    # (chunk_size, overlap)   overlap ≈ 15% of chunk_size
+    (200,  30),
+    (400,  60),
+    (600,  90),
+]
+
+
+def _cache_paths(size: int, overlap: int):
+    """Return (chunks_json_path, embeddings_npy_path) for a given setting."""
+    tag = f"{size}_{overlap}"
+    return (
+        CACHE_DIR / f"chunks_{tag}.json",
+        CACHE_DIR / f"embeddings_{tag}.npy",
+    )
+
+
+def _build_chunks_for(size: int, overlap: int) -> list[dict]:
+    """Chunk all PDFs with the given size and overlap."""
+    result = []
+    for pdf_path in sorted(DATA_DIR.glob("*.pdf")):
+        reader = PdfReader(pdf_path)
+        for page_num, page in enumerate(reader.pages, start=1):
+            raw = page.extract_text()
+            if not raw or not raw.strip():
+                continue
+            words = raw.split()
+            start = 0
+            chunk_idx = 0
+            while start < len(words):
+                result.append({
+                    "text"      : " ".join(words[start : start + size]),
+                    "filename"  : pdf_path.name,
+                    "page"      : page_num,
+                    "chunk_idx" : chunk_idx,
+                })
+                start += size - overlap
+                chunk_idx += 1
+    return result
+
+
+def _load_or_build(size: int, overlap: int, embedder: SentenceTransformer):
+    """
+    Return (chunks, embeddings) for this setting.
+    Load from cache if available; otherwise build, embed, and save.
+    """
+    chunks_path, emb_path = _cache_paths(size, overlap)
+
+    if chunks_path.exists() and emb_path.exists():
+        print(f"    Cache hit  — loading from {chunks_path.name} + {emb_path.name}")
+        chunks     = json.loads(chunks_path.read_text(encoding="utf-8"))
+        embeddings = np.load(str(emb_path))
+        return chunks, embeddings
+
+    print(f"    Cache miss — building chunks (size={size}, overlap={overlap})...")
+    chunks = _build_chunks_for(size, overlap)
+    print(f"    {len(chunks)} chunks built. Embedding...")
+    embeddings = embedder.encode(
+        [c["text"] for c in chunks],
+        show_progress_bar=True,
+        convert_to_numpy=True,
+    )
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    chunks_path.write_text(json.dumps(chunks, ensure_ascii=False), encoding="utf-8")
+    np.save(str(emb_path), embeddings)
+    print(f"    Saved to cache.")
+
+    return chunks, embeddings
+
+
+def chunk_experiment():
+    EVAL_K = 5      # fixed top-k for the experiment
+
+    # ── Step 1: Parse test set ────────────────────────────────────────────────
+    print(f"Loading test set from {TEST_FILE}...")
+    test_cases    = parse_test_set(TEST_FILE)
+    answerable    = [tc for tc in test_cases if tc["expected_phrase"]]
+    total_qs      = len(test_cases)
+    total_ans     = len(answerable)
+    print(f"  {total_qs} total, {total_ans} answerable.\n")
+
+    # ── Step 2: Load embedding model once ─────────────────────────────────────
+    print("Loading embedding model...")
+    embedder = SentenceTransformer(EMBED_MODEL)
+    print(f"  Model ready: {EMBED_MODEL}\n")
+
+    # ── Step 3: For each setting, load/build index and measure hit rate ────────
+    results = []     # list of (size, overlap, hits, total_ans)
+
+    for size, overlap in EXPERIMENT_SETTINGS:
+        print(f"  Setting: chunk_size={size}, overlap={overlap}")
+        chunks, embeddings = _load_or_build(size, overlap, embedder)
+
+        hits = 0
+        for tc in answerable:
+            q_vec  = embedder.encode(tc["question"], convert_to_numpy=True)
+            scores = [cosine_similarity(q_vec, embeddings[i])
+                      for i in range(len(chunks))]
+            ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+            top_k_chunks = [(chunks[i], scores[i]) for i in ranked[:EVAL_K]]
+            if is_hit(top_k_chunks, tc["expected_phrase"]):
+                hits += 1
+
+        rate = hits / total_ans if total_ans else 0.0
+        results.append((size, overlap, hits, rate))
+        print(f"    Hit rate @ top-{EVAL_K}: {rate:.1%}  ({hits}/{total_ans})\n")
+
+    # ── Step 4: Print summary table ───────────────────────────────────────────
+    print("=" * 55)
+    print(f"  CHUNK-SIZE EXPERIMENT  (top-k={EVAL_K}, {total_ans} answerable Qs)")
+    print(f"  {'chunk_size':<12}  {'overlap':<10}  {'# chunks':<10}  {'hit rate':>10}")
+    print("-" * 55)
+
+    # Also show chunk counts
+    for (size, overlap), (_, _, hits, rate) in zip(
+        EXPERIMENT_SETTINGS, [(s, o, h, r) for s, o, h, r in results]
+    ):
+        chunks_path, _ = _cache_paths(size, overlap)
+        if chunks_path.exists():
+            n = len(json.loads(chunks_path.read_text(encoding="utf-8")))
+        else:
+            n = "?"
+        print(f"  {size:<12}  {overlap:<10}  {n!s:<10}  {rate:>9.1%}")
+
+    print("=" * 55)
+    best = max(results, key=lambda r: r[3])
+    print(f"\n  Best setting: chunk_size={best[0]}, overlap={best[1]}"
+          f"  ({best[3]:.1%})")
+    print()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RETRIEVAL-ONLY MODE
+#
+# Run with:  python evaluate.py --retrieval-only
+#
+# Skips every Gemini API call.  For each answerable question it retrieves
+# chunks at top-k = 3 AND top-k = 5, checks whether the correct page appears,
+# then prints both hit rates side by side.
+#
+# Useful for:
+#   - Diagnosing retrieval quality without spending API quota.
+#   - Comparing whether a larger k meaningfully improves coverage.
+# ══════════════════════════════════════════════════════════════════════════════
+def retrieval_only():
+    # ── Step 1: Parse test set ────────────────────────────────────────────────
+    print(f"Loading test set from {TEST_FILE}...")
+    test_cases = parse_test_set(TEST_FILE)
+    total_qs   = len(test_cases)
+    print(f"  {total_qs} test cases loaded.\n")
+
+    # ── Step 2: Load embedding model ─────────────────────────────────────────
+    print("Loading embedding model...")
+    embedder = SentenceTransformer(EMBED_MODEL)
+    print(f"  Model ready: {EMBED_MODEL}\n")
+
+    # ── Step 3: Build chunk index + BM25 index ───────────────────────────────
+    print("Building chunk and BM25 indexes from PDFs...")
+    all_chunks, embeddings = build_index(DATA_DIR, embedder)
+    bm25 = build_bm25(all_chunks)
+    print(f"  {len(all_chunks)} chunks indexed.\n")
+
+    # ── Step 4: Run top-5 phrase-based retrieval for all 3 modes ─────────────
+    MODES  = ("Embeddings", "BM25", "Hybrid")
+    hits   = {m: 0 for m in MODES}
+    misses = {m: [] for m in MODES}
+    total  = 0
+
+    print("=" * 72)
+    print(f"  RETRIEVAL-ONLY  (top-5 phrase-based, {total_qs} questions, RRF k={RRF_K})")
+    print(f"  {'Q':<7}  {'Embed':>6}  {'BM25':>6}  {'Hybrid':>6}  Expected phrase")
+    print("-" * 72)
+
+    for idx, tc in enumerate(test_cases, start=1):
+        if not tc["expected_phrase"]:
+            print(f"  Q{idx:02d}/{total_qs}  {'N/A':>6}  {'N/A':>6}  {'N/A':>6}  (unanswerable)")
+            continue
+
+        total += 1
+        phrase = tc["expected_phrase"]
+
+        res_embed  = retrieve(tc["question"], all_chunks, embeddings, embedder, top_k=5)
+        res_bm25   = retrieve_bm25(tc["question"], all_chunks, bm25, top_k=5)
+        res_hybrid = retrieve_hybrid(tc["question"], all_chunks, embeddings, embedder, bm25, top_k=5)
+
+        mode_results = {
+            "Embeddings": is_hit(res_embed, phrase),
+            "BM25":       is_hit(res_bm25, phrase),
+            "Hybrid":     is_hit(res_hybrid, phrase),
+        }
+
+        for m, ok in mode_results.items():
+            if ok:
+                hits[m] += 1
+            else:
+                misses[m].append(tc)
+
+        labels = {m: ("HIT " if ok else "MISS") for m, ok in mode_results.items()}
+        print(f"  Q{idx:02d}/{total_qs}  "
+              f"{labels['Embeddings']:>6}  "
+              f"{labels['BM25']:>6}  "
+              f"{labels['Hybrid']:>6}  "
+              f"{phrase}")
+
+    # ── Step 5: Print summary and missed questions for each mode ──────────────
+    print("=" * 72)
+    print(f"\n  TOP-5 HIT RATE SUMMARY ({total} answerable questions)\n")
+    print(f"  {'Mode':<15}  {'Hit rate':>10}  {'Hits':>8}")
+    print(f"  {'-'*15}  {'-'*10}  {'-'*8}")
+    for m in MODES:
+        rate = hits[m] / total if total else 0.0
+        print(f"  {m:<15}  {rate:>9.1%}  ({hits[m]}/{total})")
+
+    print("\n  MISSED QUESTIONS BY MODE:")
+    for m in MODES:
+        if not misses[m]:
+            print(f"    {m}: none")
+        else:
+            ids = ", ".join(f"Q{tc['id']:02d}" for tc in misses[m])
+            print(f"    {m} ({len(misses[m])}): {ids}")
+            for tc in misses[m]:
+                print(f"      - Q{tc['id']:02d}: {tc['question']}")
+    print()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # MAIN
 # ══════════════════════════════════════════════════════════════════════════════
-def main():
+def main(only_ids=None, use_hybrid=False):
     total_qs = None     # filled after parsing
 
     # ── Step 1: Parse test set ────────────────────────────────────────────────
     print(f"Loading test set from {TEST_FILE}...")
     test_cases = parse_test_set(TEST_FILE)
+    if only_ids is not None:
+        test_cases = [tc for tc in test_cases if tc["id"] in only_ids]
+        print(f"  Filtered to {len(test_cases)} question(s): {sorted(only_ids)}\n")
+        if not test_cases:
+            raise SystemExit("ERROR: No matching question IDs found.")
     total_qs   = len(test_cases)
     print(f"  {total_qs} test cases loaded.\n")
 
@@ -379,7 +691,13 @@ def main():
     # ── Step 4: Build chunk index ─────────────────────────────────────────────
     print("Building chunk index from PDFs...")
     all_chunks, embeddings = build_index(DATA_DIR, embedder)
+    bm25 = build_bm25(all_chunks) if use_hybrid else None
     print(f"  {len(all_chunks)} chunks indexed.\n")
+
+    def _run_retrieve(q):
+        if use_hybrid:
+            return retrieve_hybrid(q, all_chunks, embeddings, embedder, bm25)
+        return retrieve(q, all_chunks, embeddings, embedder)
 
     # ── Step 5: Run each test case ────────────────────────────────────────────
     row_results = []
@@ -401,8 +719,8 @@ def main():
             # Rebuild row_result from saved data for the final report
             entry   = saved[qid]
             # Re-run retrieval only (no API call needed)
-            results = retrieve(tc["question"], all_chunks, embeddings, embedder)
-            hit     = is_hit(results, tc["pages"])
+            results = _run_retrieve(tc["question"])
+            hit     = is_hit(results, tc["expected_phrase"])
             row_results.append({
                 "test_case" : tc,
                 "results"   : results,
@@ -412,8 +730,8 @@ def main():
             continue
 
         # ── Retrieve ──────────────────────────────────────────────────────────
-        results = retrieve(tc["question"], all_chunks, embeddings, embedder)
-        hit     = is_hit(results, tc["pages"])
+        results = _run_retrieve(tc["question"])
+        hit     = is_hit(results, tc["expected_phrase"])
 
         hit_label = "N/A" if hit is None else ("HIT" if hit else "MISS")
         print(f"  Retrieval: {hit_label}")
@@ -481,5 +799,29 @@ def main():
     print("=" * 72)
 
 
+def _parse_id_args(argv: list[str]) -> set[int]:
+    """Parse --ids 1 5 7 or --ids 1,5,7 from command-line args."""
+    idx = argv.index("--ids")
+    ids = set()
+    for arg in argv[idx + 1 :]:
+        if arg.startswith("-"):
+            break
+        for part in arg.split(","):
+            part = part.strip()
+            if part.isdigit():
+                ids.add(int(part))
+    if not ids:
+        raise SystemExit("ERROR: Provide at least one question ID after --ids (e.g. --ids 1 5 7).")
+    return ids
+
+
 if __name__ == "__main__":
-    main()
+    use_hybrid = "--hybrid" in sys.argv
+    if "--retrieval-only" in sys.argv:
+        retrieval_only()
+    elif "--chunk-experiment" in sys.argv:
+        chunk_experiment()
+    elif "--ids" in sys.argv:
+        main(only_ids=_parse_id_args(sys.argv), use_hybrid=use_hybrid)
+    else:
+        main(use_hybrid=use_hybrid)

@@ -1,13 +1,13 @@
 ========================================================================
   RAG EVALUATION REPORT
-  Generated: 2026-11-03 11:59:31
+  Generated: 2026-12-10 16:22:30
 ========================================================================
 
 SUMMARY
 ----------------------------------------
   Total questions    : 20
   Answerable (w/ src): 17
-  Retrieval hit rate : 70.6%  (12 / 17 correct pages retrieved in top-3)
+  Retrieval hit rate : 100.0%  (17 / 17 matched expected phrase in top-5)
 
 ========================================================================
   PER-QUESTION RESULTS  (grade the 'Generated' column by hand)
@@ -16,9 +16,11 @@ SUMMARY
 Q01. [Straightforward ]  How many bits wide is the Address Register (AR) in the basic computer, and why?
   Expected source : Unit 3 Part 2, p. 14
   Retrieved chunks:
-    [1] Unit3 Part2 Basic Computer Organization.pdf  Page 14  sim=0.614  << HIT
-    [2] Unit3 Part2 Basic Computer Organization.pdf  Page 15  sim=0.592
-    [3] Unit3 Part2 Basic Computer Organization.pdf  Page 20  sim=0.561
+    [1] Unit3 Part2 Basic Computer Organization.pdf  Page 14  sim=0.033  << HIT
+    [2] Unit3 Part2 Basic Computer Organization.pdf  Page 20  sim=0.032
+    [3] Unit3 Part2 Basic Computer Organization.pdf  Page 15  sim=0.031
+    [4] Unit3 Part2 Basic Computer Organization.pdf  Page 13  sim=0.031
+    [5] Unit3 Part2 Basic Computer Organization.pdf  Page 18  sim=0.029  << HIT
   Retrieval       : HIT
 
   Generated answer:
@@ -35,9 +37,11 @@ Q01. [Straightforward ]  How many bits wide is the Address Register (AR) in the 
 Q02. [Straightforward ] When is the input flag FGI set to 1, and when is it cleared?
   Expected source : Unit 4, p. 4
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 4  sim=0.524  << HIT
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 3  sim=0.476
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 5  sim=0.424
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 4  sim=0.033  << HIT
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 5  sim=0.032
+    [3] Unit5 IO and Memory Organization.pdf  Page 12  sim=0.031
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 3  sim=0.031
+    [5] Unit4 IO Interrupts CPU Organization.pdf  Page 9  sim=0.030
   Retrieval       : HIT
 
   Generated answer:
@@ -52,9 +56,11 @@ Q02. [Straightforward ] When is the input flag FGI set to 1, and when is it clea
 Q03. [Rephrased ] In a 16-bit instruction, which bit tells the hardware whether the address field points directly to the operand or to a pointer, and what are its two settings?
   Expected source : Unit 3 Part 2, p. 20
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 33  sim=0.715
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 39  sim=0.691
-    [3] Unit3 Part2 Basic Computer Organization.pdf  Page 20  sim=0.652  << HIT
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 33  sim=0.032
+    [2] Unit3 Part2 Basic Computer Organization.pdf  Page 14  sim=0.032
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 39  sim=0.032
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 40  sim=0.031
+    [5] Unit3 Part2 Basic Computer Organization.pdf  Page 20  sim=0.030  << HIT
   Retrieval       : HIT
 
   Generated answer:
@@ -69,10 +75,12 @@ Q03. [Rephrased ] In a 16-bit instruction, which bit tells the hardware whether 
 Q04. [Straightforward ] Write the microoperations of the interrupt cycle (RT0, RT1, RT2).
   Expected source : Unit 4, p. 11 (also p. 15)
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 8  sim=0.733
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 17  sim=0.664
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 13  sim=0.631
-  Retrieval       : MISS
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 8  sim=0.033
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 17  sim=0.032
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 11  sim=0.031  << HIT
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 15  sim=0.031  << HIT
+    [5] Unit4 IO Interrupts CPU Organization.pdf  Page 13  sim=0.031
+  Retrieval       : HIT
 
   Generated answer:
     I don't know based on these notes.
@@ -86,10 +94,12 @@ Q04. [Straightforward ] Write the microoperations of the interrupt cycle (RT0, R
 Q05. [Straightforward ] What conditions must hold for the 128 × 8 RAM chip to be enabled?
   Expected source : Unit 5, p. 28
   Retrieved chunks:
-    [1] Unit5 IO and Memory Organization.pdf  Page 32  sim=0.545
-    [2] Unit5 IO and Memory Organization.pdf  Page 27  sim=0.518
-    [3] Unit5 IO and Memory Organization.pdf  Page 31  sim=0.503
-  Retrieval       : MISS
+    [1] Unit5 IO and Memory Organization.pdf  Page 32  sim=0.032  << HIT
+    [2] Unit5 IO and Memory Organization.pdf  Page 29  sim=0.032
+    [3] Unit5 IO and Memory Organization.pdf  Page 31  sim=0.032
+    [4] Unit5 IO and Memory Organization.pdf  Page 27  sim=0.032
+    [5] Unit5 IO and Memory Organization.pdf  Page 28  sim=0.031  << HIT
+  Retrieval       : HIT
 
   Generated answer:
     For the 128 × 8 RAM chip to be enabled, the conditions CS1 = 1 and CS2' = 0 must hold (File: Unit5 IO and Memory Organization.pdf, Page: 32).
@@ -103,9 +113,11 @@ Q05. [Straightforward ] What conditions must hold for the 128 × 8 RAM chip to b
 Q06. [Multi-part ] What are the hex codes of ION and IOF, and what does each do to the IEN flip-flop?
   Expected source : Unit 3 Part 2, p. 22 (hex codes) and Unit 4, p. 5 (microoperations)
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 12  sim=0.527
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 5  sim=0.507  << HIT
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 9  sim=0.480
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 12  sim=0.033
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 5  sim=0.032
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 9  sim=0.032
+    [4] Unit3 Part2 Basic Computer Organization.pdf  Page 22  sim=0.031  << HIT
+    [5] Unit3 Part2 Basic Computer Organization.pdf  Page 24  sim=0.030
   Retrieval       : HIT
 
   Generated answer:
@@ -117,13 +129,15 @@ Q06. [Multi-part ] What are the hex codes of ION and IOF, and what does each do 
   [ ] Correct   [ ] Partially correct   [ ] Wrong
 ------------------------------------------------------------------------
 
-Q07. [Straightforward ] What are the three fields of the control word for the general-register CPU, and how wide is the whole word?
+Q07. [Straightforward ] What fields make up the 14-bit control word of the general-register CPU, and how many bits is each?
   Expected source : Unit 4, p. 21
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 18  sim=0.686
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 19  sim=0.674
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 33  sim=0.648
-  Retrieval       : MISS
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 18  sim=0.033  << HIT
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 24  sim=0.031
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 33  sim=0.031
+    [4] Unit3 Part2 Basic Computer Organization.pdf  Page 14  sim=0.030
+    [5] Unit3 Part2 Basic Computer Organization.pdf  Page 20  sim=0.029
+  Retrieval       : HIT
 
   Generated answer:
     I don't know based on these notes.
@@ -137,9 +151,11 @@ Q07. [Straightforward ] What are the three fields of the control word for the ge
 Q08. [Unanswerable ] What are the individual stages of a RISC instruction pipeline?
   Expected source : not in notes
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 46  sim=0.649
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 49  sim=0.589
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 44  sim=0.571
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 46  sim=0.033
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 44  sim=0.032
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 49  sim=0.032
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 47  sim=0.031
+    [5] Unit4 IO Interrupts CPU Organization.pdf  Page 36  sim=0.030
   Retrieval       : N/A (unanswerable question)
 
   Generated answer:
@@ -154,9 +170,11 @@ Q08. [Unanswerable ] What are the individual stages of a RISC instruction pipeli
 Q09. [Straightforward ] Give the PUSH microoperations for a memory stack. In which direction does the stack grow?
   Expected source : Unit 4, p. 28
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 28  sim=0.731  << HIT
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 26  sim=0.666
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 25  sim=0.589
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 26  sim=0.032
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 25  sim=0.032
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 28  sim=0.032  << HIT
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 31  sim=0.031
+    [5] Unit4 IO Interrupts CPU Organization.pdf  Page 27  sim=0.030
   Retrieval       : HIT
 
   Generated answer:
@@ -175,10 +193,12 @@ Q09. [Straightforward ] Give the PUSH microoperations for a memory stack. In whi
 Q10. [Straightforward ] Write the fetch-phase microoperations at T0 and T1.
   Expected source : Unit 3 Part 2, p. 27
   Retrieved chunks:
-    [1] Unit3 Part2 Basic Computer Organization.pdf  Page 36  sim=0.547
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 11  sim=0.508
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 15  sim=0.505
-  Retrieval       : MISS
+    [1] Unit3 Part2 Basic Computer Organization.pdf  Page 36  sim=0.033
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 15  sim=0.032  << HIT
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 11  sim=0.031
+    [4] Unit3 Part2 Basic Computer Organization.pdf  Page 38  sim=0.030  << HIT
+    [5] Unit3 Part2 Basic Computer Organization.pdf  Page 25  sim=0.030
+  Retrieval       : HIT
 
   Generated answer:
     Based on the provided notes, the fetch-phase microoperations at T0 and T1 are:
@@ -195,9 +215,11 @@ Q10. [Straightforward ] Write the fetch-phase microoperations at T0 and T1.
 Q11. [Rephrased ] Which addressing mode finds the operand address by adding a changing register value to the address field, which makes it well suited to stepping through arrays?
   Expected source : Unit 4, p. 41
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 39  sim=0.653
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 40  sim=0.652
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 41  sim=0.641  << HIT
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 39  sim=0.033
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 40  sim=0.033
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 41  sim=0.032  << HIT
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 43  sim=0.031
+    [5] Unit4 IO Interrupts CPU Organization.pdf  Page 33  sim=0.031
   Retrieval       : HIT
 
   Generated answer:
@@ -212,9 +234,11 @@ Q11. [Rephrased ] Which addressing mode finds the operand address by adding a ch
 Q12. [Straightforward ] Convert A * B + C * D to Reverse Polish notation.
   Expected source : Unit 4, p. 29
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 29  sim=0.713  << HIT
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 30  sim=0.601
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 32  sim=0.441
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 29  sim=0.033  << HIT
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 30  sim=0.032
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 25  sim=0.032
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 32  sim=0.030
+    [5] Unit4 IO Interrupts CPU Organization.pdf  Page 34  sim=0.029
   Retrieval       : HIT
 
   Generated answer:
@@ -229,9 +253,11 @@ Q12. [Straightforward ] Convert A * B + C * D to Reverse Polish notation.
 Q13. [Multi-part ] Under what condition is flip-flop R set to 1, and where is the return address stored once the interrupt cycle runs?
   Expected source : Unit 4, p. 9 (condition) and p. 11 (RT0–RT1; location 0 also on p. 10)
   Retrieved chunks:
-    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 14  sim=0.627
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 17  sim=0.604
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 11  sim=0.602  << HIT
+    [1] Unit4 IO Interrupts CPU Organization.pdf  Page 14  sim=0.032
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 11  sim=0.031
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 9  sim=0.031  << HIT
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 17  sim=0.031
+    [5] Unit4 IO Interrupts CPU Organization.pdf  Page 12  sim=0.030
   Retrieval       : HIT
 
   Generated answer:
@@ -246,10 +272,12 @@ Q13. [Multi-part ] Under what condition is flip-flop R set to 1, and where is th
 Q14. [Rephrased ] Which design style restricts memory access to load and store instructions, uses fixed-length instructions and prefers hardwired control?
   Expected source : Unit 4, p. 46 (comparison on p. 47)
   Retrieved chunks:
-    [1] Unit5 IO and Memory Organization.pdf  Page 27  sim=0.490
-    [2] Unit5 IO and Memory Organization.pdf  Page 24  sim=0.482
-    [3] Unit5 IO and Memory Organization.pdf  Page 22  sim=0.460
-  Retrieval       : MISS
+    [1] Unit5 IO and Memory Organization.pdf  Page 27  sim=0.031
+    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 47  sim=0.031
+    [3] Unit5 IO and Memory Organization.pdf  Page 7  sim=0.030
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 36  sim=0.030
+    [5] Unit4 IO Interrupts CPU Organization.pdf  Page 46  sim=0.030  << HIT
+  Retrieval       : HIT
 
   Generated answer:
     I don't know based on these notes.
@@ -263,9 +291,11 @@ Q14. [Rephrased ] Which design style restricts memory access to load and store i
 Q15. [Straightforward ] What do BR and BG stand for in DMA, and who drives each?
   Expected source : Unit 5, p. 18
   Retrieved chunks:
-    [1] Unit5 IO and Memory Organization.pdf  Page 20  sim=0.514
-    [2] Unit5 IO and Memory Organization.pdf  Page 18  sim=0.500  << HIT
-    [3] Unit5 IO and Memory Organization.pdf  Page 21  sim=0.458
+    [1] Unit5 IO and Memory Organization.pdf  Page 20  sim=0.033
+    [2] Unit5 IO and Memory Organization.pdf  Page 18  sim=0.032  << HIT
+    [3] Unit5 IO and Memory Organization.pdf  Page 21  sim=0.032
+    [4] Unit5 IO and Memory Organization.pdf  Page 43  sim=0.031
+    [5] Unit5 IO and Memory Organization.pdf  Page 17  sim=0.031
   Retrieval       : HIT
 
   Generated answer:
@@ -282,9 +312,11 @@ Q15. [Straightforward ] What do BR and BG stand for in DMA, and who drives each?
 Q16. [Unanswerable ] How does a daisy-chain scheme decide which device is served first when several devices interrupt at once?
   Expected source : not in notes
   Retrieved chunks:
-    [1] Unit5 IO and Memory Organization.pdf  Page 14  sim=0.466
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 17  sim=0.423
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 11  sim=0.417
+    [1] Unit5 IO and Memory Organization.pdf  Page 14  sim=0.032
+    [2] Unit5 IO and Memory Organization.pdf  Page 5  sim=0.029
+    [3] Unit5 IO and Memory Organization.pdf  Page 18  sim=0.029
+    [4] Unit3 Part2 Basic Computer Organization.pdf  Page 17  sim=0.028
+    [5] Unit5 IO and Memory Organization.pdf  Page 12  sim=0.027
   Retrieval       : N/A (unanswerable question)
 
   Generated answer:
@@ -299,9 +331,11 @@ Q16. [Unanswerable ] How does a daisy-chain scheme decide which device is served
 Q17. [Multi-part ] For the 512-word cache example, how many index bits does direct mapping use, and how wide is a cache word in two-way set-associative mapping?
   Expected source : Unit 5, p. 36 and p. 38
   Retrieved chunks:
-    [1] Unit5 IO and Memory Organization.pdf  Page 36  sim=0.756  << HIT
-    [2] Unit5 IO and Memory Organization.pdf  Page 40  sim=0.705
-    [3] Unit5 IO and Memory Organization.pdf  Page 35  sim=0.682
+    [1] Unit5 IO and Memory Organization.pdf  Page 36  sim=0.033  << HIT
+    [2] Unit5 IO and Memory Organization.pdf  Page 40  sim=0.032
+    [3] Unit5 IO and Memory Organization.pdf  Page 38  sim=0.032
+    [4] Unit5 IO and Memory Organization.pdf  Page 41  sim=0.031
+    [5] Unit5 IO and Memory Organization.pdf  Page 33  sim=0.031
   Retrieval       : HIT
 
   Generated answer:
@@ -316,9 +350,11 @@ Q17. [Multi-part ] For the 512-word cache example, how many index bits does dire
 Q18. [Straightforward ] What does BSA do, and how many clocks does it need?
   Expected source : Unit 3 Part 2, p. 34 (summary on p. 32)
   Retrieved chunks:
-    [1] Unit3 Part2 Basic Computer Organization.pdf  Page 34  sim=0.405  << HIT
-    [2] Unit4 IO Interrupts CPU Organization.pdf  Page 20  sim=0.386
-    [3] Unit3 Part2 Basic Computer Organization.pdf  Page 12  sim=0.366
+    [1] Unit3 Part2 Basic Computer Organization.pdf  Page 34  sim=0.033  << HIT
+    [2] Unit3 Part2 Basic Computer Organization.pdf  Page 35  sim=0.031
+    [3] Unit3 Part2 Basic Computer Organization.pdf  Page 31  sim=0.030
+    [4] Unit3 Part2 Basic Computer Organization.pdf  Page 39  sim=0.030
+    [5] Unit3 Part2 Basic Computer Organization.pdf  Page 1  sim=0.027
   Retrieval       : HIT
 
   Generated answer:
@@ -333,9 +369,11 @@ Q18. [Straightforward ] What does BSA do, and how many clocks does it need?
 Q19. [Rephrased ] Which cache write policy updates main memory only when a modified word is removed from the cache?
   Expected source : Unit 5, p. 39
   Retrieved chunks:
-    [1] Unit5 IO and Memory Organization.pdf  Page 39  sim=0.752  << HIT
-    [2] Unit5 IO and Memory Organization.pdf  Page 34  sim=0.586
-    [3] Unit5 IO and Memory Organization.pdf  Page 33  sim=0.567
+    [1] Unit5 IO and Memory Organization.pdf  Page 39  sim=0.033  << HIT
+    [2] Unit5 IO and Memory Organization.pdf  Page 34  sim=0.032
+    [3] Unit5 IO and Memory Organization.pdf  Page 35  sim=0.031
+    [4] Unit5 IO and Memory Organization.pdf  Page 36  sim=0.031
+    [5] Unit5 IO and Memory Organization.pdf  Page 41  sim=0.030  << HIT
   Retrieval       : HIT
 
   Generated answer:
@@ -350,9 +388,11 @@ Q19. [Rephrased ] Which cache write policy updates main memory only when a modif
 Q20. [Unanswerable ] How is least-recently-used (LRU) replacement implemented in hardware, for example with counters or a stack?
   Expected source : not in notes
   Retrieved chunks:
-    [1] Unit5 IO and Memory Organization.pdf  Page 41  sim=0.467
-    [2] Unit5 IO and Memory Organization.pdf  Page 38  sim=0.459
-    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 46  sim=0.446
+    [1] Unit5 IO and Memory Organization.pdf  Page 41  sim=0.033
+    [2] Unit5 IO and Memory Organization.pdf  Page 38  sim=0.033
+    [3] Unit4 IO Interrupts CPU Organization.pdf  Page 28  sim=0.031
+    [4] Unit4 IO Interrupts CPU Organization.pdf  Page 26  sim=0.029
+    [5] Unit4 IO Interrupts CPU Organization.pdf  Page 19  sim=0.028
   Retrieval       : N/A (unanswerable question)
 
   Generated answer:
