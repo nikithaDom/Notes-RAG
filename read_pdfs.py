@@ -1,57 +1,66 @@
 """
 read_pdfs.py  —  A simple local RAG pipeline
 ----------------------------------------------
-Steps:
-  1. Read every PDF in ./data
-  2. Split pages into overlapping chunks
-  3. Embed every chunk once (all-MiniLM-L6-v2, runs offline)
-  4. On each question:
-       a. Embed the question
-       b. Find top-3 chunks by cosine similarity  (Retrieve)
-       c. Build a prompt with those chunks        (Augment)
-       d. Call Gemini to answer                   (Generate)
+Functions:
+  - load_index()       : loads or builds chunks, embeddings (cached), and BM25 index
+  - retrieve(question) : hybrid search (embeddings + BM25 via RRF, k=60) returning top-5
+  - answer(question)   : retrieves top-5 chunks, calls Gemini, returns (answer_text, sources)
+
+Run interactively:
+    python read_pdfs.py
 """
 
 import os
+import re
+import json
 # pyrefly: ignore[missing-import]
 import numpy as np
 from pathlib import Path
 # pyrefly: ignore[missing-import]
-from dotenv import load_dotenv                          # Part 1 – read .env file
+from dotenv import load_dotenv                          # read .env file
 # pyrefly: ignore[missing-import]
-from pypdf import PdfReader                             # Part 2 – open PDFs
+from pypdf import PdfReader                             # open PDFs
 # pyrefly: ignore[missing-import]
-from sentence_transformers import SentenceTransformer   # Part 3 – local embeddings
+from sentence_transformers import SentenceTransformer   # local embeddings
 # pyrefly: ignore[missing-import]
-from google import genai                                # Part 4 – Gemini API client
+from rank_bm25 import BM25Okapi                         # BM25 keyword search
+# pyrefly: ignore[missing-import]
+from google import genai                                # Gemini API client
 
 
-# ── Part 5: Load the API key from .env ───────────────────────────────────────
-#   .env is a plain text file that holds secrets.
-#   We never put secrets directly in the code (someone might share the file).
-#   load_dotenv() reads .env and puts the values into os.environ so the
-#   rest of the program can access them with os.getenv().
+# ── Settings ──────────────────────────────────────────────────────────────────
 load_dotenv()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-if not GEMINI_API_KEY or GEMINI_API_KEY == "your_api_key_here":
-    raise SystemExit(
-        "ERROR: Add your Gemini API key to the .env file.\n"
-        "  Open .env and replace 'your_api_key_here' with your real key."
-    )
+DATA_DIR     = Path("data")
+CACHE_DIR    = Path("scratch/embed_cache")
+CHUNK_SIZE   = 400
+OVERLAP      = 50
+TOP_K        = 5
+RRF_K        = 60
+EMBED_MODEL  = "all-MiniLM-L6-v2"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+STOP_WORDS = {
+    "a", "an", "the", "and", "or", "but", "in", "on", "at", "to",
+    "for", "of", "with", "by", "from", "is", "are", "was", "were",
+    "be", "been", "being", "have", "has", "had", "do", "does", "did",
+    "will", "would", "could", "should", "may", "might", "this", "that",
+    "it", "its", "i", "we", "you", "he", "she", "they", "what", "which",
+    "who", "how", "when", "where", "not", "no", "if", "as", "so", "then",
+    "than", "into", "about", "can", "each", "their", "there", "any",
+}
+
+# Module-level state populated by load_index()
+_embedder         = None
+_all_chunks       = None
+_chunk_embeddings = None
+_bm25             = None
 
 
-# ── Part 6: Settings ──────────────────────────────────────────────────────────
-CHUNK_SIZE    = 400
-OVERLAP       = 50
-TOP_K         = 3
-EMBED_MODEL   = "all-MiniLM-L6-v2"
-GEMINI_MODEL  = "gemini-3.6-flash"
-
-
-# ── Part 7: Chunking function ─────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 def chunk_text(text, filename, page_num,
                chunk_size=CHUNK_SIZE, overlap=OVERLAP):
+    """Split text into overlapping word chunks with source metadata."""
     words  = text.split()
     chunks = []
     start  = 0
@@ -67,74 +76,108 @@ def chunk_text(text, filename, page_num,
     return chunks
 
 
-# ── Part 8: Cosine similarity ─────────────────────────────────────────────────
 def cosine_similarity(a, b):
+    """Compute cosine similarity between two vectors."""
     return np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-10)
 
 
-# ── Part 9: Load the local embedding model ────────────────────────────────────
-print("Loading embedding model...")
-embedder = SentenceTransformer(EMBED_MODEL)
-print(f"Model ready: {EMBED_MODEL}\n")
+def tokenize(text: str) -> list[str]:
+    """Lowercase, strip punctuation, split, and remove stop-words."""
+    clean = re.sub(r"[^a-z0-9\s]", " ", text.lower())
+    return [w for w in clean.split() if w and w not in STOP_WORDS]
 
 
-# ── Part 10: Load, chunk and embed all PDFs ───────────────────────────────────
-DATA_DIR  = Path("data")
-pdf_files = sorted(DATA_DIR.glob("*.pdf"))
-
-if not pdf_files:
-    raise SystemExit("No PDF files found in the 'data' folder.")
-
-print(f"Found {len(pdf_files)} PDF(s). Loading and chunking...")
-all_chunks = []
-
-for pdf_path in pdf_files:
-    reader = PdfReader(pdf_path)
-    for page_num, page in enumerate(reader.pages, start=1):
-        raw_text = page.extract_text()
-        if not raw_text or not raw_text.strip():
-            continue
-        all_chunks.extend(chunk_text(raw_text, pdf_path.name, page_num))
-
-print(f"Chunking done: {len(all_chunks)} chunks.\n")
-print("Embedding all chunks (one-time setup)...")
-
-chunk_embeddings = embedder.encode(
-    [c["text"] for c in all_chunks],
-    show_progress_bar=True,
-    convert_to_numpy=True,
-)
-print(f"Done. Each chunk = {chunk_embeddings.shape[1]}-number vector.\n")
-
-
-# ── Part 11: Retrieval — find the top-K most similar chunks ──────────────────
-def retrieve(query, top_k=TOP_K):
+# ── Core API: load_index, retrieve, answer ────────────────────────────────────
+def load_index(force_rebuild: bool = False):
     """
-    Convert the question into a vector, then score every chunk.
-    Return the top_k chunks and their similarity scores.
+    Load the embedding model, chunks, embeddings (from disk cache if present),
+    and BM25 index. Returns (all_chunks, chunk_embeddings, bm25).
     """
-    q_vec  = embedder.encode(query, convert_to_numpy=True)
-    scores = [cosine_similarity(q_vec, chunk_embeddings[i])
-              for i in range(len(all_chunks))]
-    ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
-    return [(all_chunks[i], scores[i]) for i in ranked[:top_k]]
+    global _embedder, _all_chunks, _chunk_embeddings, _bm25
+
+    if _embedder is None:
+        print("Loading embedding model...")
+        _embedder = SentenceTransformer(EMBED_MODEL)
+        print(f"Model ready: {EMBED_MODEL}\n")
+
+    tag         = f"{CHUNK_SIZE}_{OVERLAP}"
+    chunks_path = CACHE_DIR / f"chunks_{tag}.json"
+    emb_path    = CACHE_DIR / f"embeddings_{tag}.npy"
+
+    if not force_rebuild and chunks_path.exists() and emb_path.exists():
+        print(f"Loading cached chunks and embeddings from {CACHE_DIR}...")
+        _all_chunks       = json.loads(chunks_path.read_text(encoding="utf-8"))
+        _chunk_embeddings = np.load(str(emb_path))
+        print(f"Loaded {len(_all_chunks)} chunks from cache.\n")
+    else:
+        pdf_files = sorted(DATA_DIR.glob("*.pdf"))
+        if not pdf_files:
+            raise SystemExit("No PDF files found in the 'data' folder.")
+
+        print(f"Found {len(pdf_files)} PDF(s). Loading and chunking...")
+        _all_chunks = []
+        for pdf_path in pdf_files:
+            reader = PdfReader(pdf_path)
+            for page_num, page in enumerate(reader.pages, start=1):
+                raw_text = page.extract_text()
+                if not raw_text or not raw_text.strip():
+                    continue
+                _all_chunks.extend(chunk_text(raw_text, pdf_path.name, page_num))
+
+        print(f"Chunking done: {len(_all_chunks)} chunks.")
+        print("Embedding all chunks (one-time setup)...")
+        _chunk_embeddings = _embedder.encode(
+            [c["text"] for c in _all_chunks],
+            show_progress_bar=True,
+            convert_to_numpy=True,
+        )
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        chunks_path.write_text(
+            json.dumps(_all_chunks, ensure_ascii=False), encoding="utf-8"
+        )
+        np.save(str(emb_path), _chunk_embeddings)
+        print(f"Saved cache to {CACHE_DIR}.\n")
+
+    _bm25 = BM25Okapi([tokenize(c["text"]) for c in _all_chunks])
+    return _all_chunks, _chunk_embeddings, _bm25
 
 
-# ── Part 12: Build the prompt ─────────────────────────────────────────────────
-def build_prompt(question, results):
+def retrieve(question: str, top_k: int = TOP_K, rrf_k: int = RRF_K):
     """
-    Assemble the text we send to Gemini.
-
-    We give the model:
-      - A strict instruction: answer ONLY from the provided context.
-      - The actual context (the top-3 chunks), each labelled with its source.
-      - The user's question.
-
-    Why the strict instruction?
-      Without it, the model uses its general knowledge and may invent answers
-      that are not in the notes. This is called 'hallucination'.
-      The instruction forces it to stay grounded in the retrieved text.
+    Retrieve the top_k chunks for a question using hybrid search
+    (embedding cosine similarity + BM25 combined via Reciprocal Rank Fusion).
+    Returns a list of (chunk_dict, rrf_score) tuples.
     """
+    if _all_chunks is None or _chunk_embeddings is None or _bm25 is None:
+        load_index()
+
+    q_vec        = _embedder.encode(question, convert_to_numpy=True)
+    embed_scores = [
+        cosine_similarity(q_vec, _chunk_embeddings[i])
+        for i in range(len(_all_chunks))
+    ]
+    embed_ranked = sorted(
+        range(len(_all_chunks)), key=lambda i: embed_scores[i], reverse=True
+    )
+
+    bm25_scores = _bm25.get_scores(tokenize(question))
+    bm25_ranked = sorted(
+        range(len(_all_chunks)), key=lambda i: bm25_scores[i], reverse=True
+    )
+
+    rrf_scores = {}
+    for rank, idx in enumerate(embed_ranked, start=1):
+        rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (rrf_k + rank)
+    for rank, idx in enumerate(bm25_ranked, start=1):
+        rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (rrf_k + rank)
+
+    ranked = sorted(rrf_scores.keys(), key=lambda i: rrf_scores[i], reverse=True)
+    return [(_all_chunks[i], rrf_scores[i]) for i in ranked[:top_k]]
+
+
+def build_prompt(question: str, results) -> str:
+    """Assemble the grounded prompt from the retrieved chunks and question."""
     context_block = ""
     for rank, (chunk, score) in enumerate(results, start=1):
         context_block += (
@@ -142,7 +185,7 @@ def build_prompt(question, results):
             f"{chunk['text']}\n\n"
         )
 
-    prompt = f"""You are a study assistant. Answer the question using ONLY the context below.
+    return f"""You are a study assistant. Answer the question using ONLY the context below.
 - Cite each source as (File: <filename>, Page: <page>) after each relevant sentence.
 - If the context only partly answers the question, give what it supports and clearly state what is missing.
 - Say "I don't know based on these notes." only if the context has nothing relevant.
@@ -153,58 +196,65 @@ CONTEXT:
 QUESTION: {question}
 
 ANSWER:"""
-    return prompt
 
 
-# ── Part 13: Generate — call Gemini ──────────────────────────────────────────
-def generate(prompt):
-    """
-    Send the prompt to Gemini and return the text response.
-
-    genai.Client uses GEMINI_API_KEY to authenticate.
-    client.models.generate_content() sends the prompt and gets a reply.
-    """
-    client   = genai.Client(api_key=GEMINI_API_KEY)
+def generate(prompt: str) -> str:
+    """Send the prompt to Gemini and return the response text."""
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key or api_key == "your_api_key_here":
+        raise SystemExit(
+            "ERROR: Add your Gemini API key to the .env file.\n"
+            "  Open .env and replace 'your_api_key_here' with your real key."
+        )
+    client   = genai.Client(api_key=api_key)
     response = client.models.generate_content(
         model    = GEMINI_MODEL,
         contents = prompt,
     )
-    return response.text
+    return (response.text or "").strip()
 
 
-# ── Part 14: Interactive RAG loop ─────────────────────────────────────────────
-print("=" * 70)
-print("  NOTES RAG  —  ask questions about your PDFs  (type 'quit' to exit)")
-print("=" * 70)
+def answer(question: str, top_k: int = TOP_K):
+    """
+    Retrieve top-k chunks with hybrid search, generate an answer with Gemini,
+    and return (answer_text, sources) where sources is [(filename, page), ...].
+    """
+    results     = retrieve(question, top_k=top_k)
+    prompt      = build_prompt(question, results)
+    answer_text = generate(prompt)
+    sources     = [(chunk["filename"], chunk["page"]) for chunk, _ in results]
+    return answer_text, sources
 
-while True:
-    question = input("\nYour question: ").strip()
 
-    if not question:
-        continue
-    if question.lower() in ("quit", "exit", "q"):
-        print("Bye!")
-        break
+# ── Interactive CLI ───────────────────────────────────────────────────────────
+def main():
+    load_index()
 
-    # Step A: Retrieve top-3 chunks
-    print("\nSearching notes...")
-    results = retrieve(question)
+    print("=" * 70)
+    print("  NOTES RAG  —  ask questions about your PDFs  (type 'quit' to exit)")
+    print("=" * 70)
 
-    # Step B: Build the prompt
-    prompt = build_prompt(question, results)
+    while True:
+        question = input("\nYour question: ").strip()
 
-    # Step C: Generate the answer
-    print("Asking Gemini...\n")
-    answer = generate(prompt)
+        if not question:
+            continue
+        if question.lower() in ("quit", "exit", "q"):
+            print("Bye!")
+            break
 
-    # Step D: Print the answer
-    print("-" * 70)
-    print("ANSWER:")
-    print(answer)
+        print("\nSearching notes and asking Gemini...\n")
+        answer_text, sources = answer(question)
 
-    # Step E: Print the sources used
-    print("\nSOURCES RETRIEVED:")
-    for rank, (chunk, score) in enumerate(results, start=1):
-        print(f"  [{rank}] {chunk['filename']}  |  Page {chunk['page']}"
-              f"  |  similarity: {score:.3f}")
-    print("-" * 70)
+        print("-" * 70)
+        print("ANSWER:")
+        print(answer_text)
+
+        print("\nSOURCES RETRIEVED:")
+        for rank, (filename, page) in enumerate(sources, start=1):
+            print(f"  [{rank}] {filename}  |  Page {page}")
+        print("-" * 70)
+
+
+if __name__ == "__main__":
+    main()
