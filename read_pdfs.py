@@ -26,6 +26,8 @@ from sentence_transformers import SentenceTransformer   # local embeddings
 from rank_bm25 import BM25Okapi                         # BM25 keyword search
 # pyrefly: ignore[missing-import]
 from google import genai                                # Gemini API client
+# pyrefly: ignore[missing-import]
+from google.genai import types
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -210,7 +212,7 @@ QUESTION: {question}
 ANSWER:"""
 
 
-def generate(prompt: str) -> str:
+def generate(prompt: str, temperature: float | None = None) -> str:
     """Send the prompt to Gemini and return the response text."""
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key or api_key == "your_api_key_here":
@@ -218,10 +220,16 @@ def generate(prompt: str) -> str:
             "ERROR: Add your Gemini API key to the .env file.\n"
             "  Open .env and replace 'your_api_key_here' with your real key."
         )
-    client   = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key)
+    config = (
+        types.GenerateContentConfig(temperature=temperature)
+        if temperature is not None
+        else None
+    )
     response = client.models.generate_content(
         model    = GEMINI_MODEL,
         contents = prompt,
+        config   = config,
     )
     return (response.text or "").strip()
 

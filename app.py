@@ -15,6 +15,8 @@ Run:
 
 import io
 import re
+import uuid
+import random
 import shutil
 import hashlib
 from pathlib import Path
@@ -31,6 +33,7 @@ import read_pdfs
 
 LIBRARY_DIR    = Path("library")
 FILE_CACHE_DIR = Path("scratch/embed_cache/files")
+QUIZZES_DIR    = Path("quizzes")
 
 st.set_page_config(page_title="Notes RAG", page_icon="📚", layout="wide")
 st.title("Notes RAG Study Assistant")
@@ -244,14 +247,78 @@ def _handle_api_error(exc: Exception):
 
 
 QUIZ_TOP_K = 10
+QUIZ_TEMPERATURE = 0.8
+QUESTION_HISTORY_FILE = QUIZZES_DIR / "question_history.json"
 
 
 def _sample_subject_chunks(chunks: list[dict], max_chunks: int = 12) -> list[dict]:
-    """Pick up to max_chunks evenly spaced chunks across the selected subjects."""
+    """
+    Stratified random sampling spread across the subject's whole page range.
+    Splits chunks into max_chunks buckets and picks one random chunk per bucket.
+    """
     if len(chunks) <= max_chunks:
-        return list(chunks)
-    step = len(chunks) / max_chunks
-    return [chunks[int(i * step)] for i in range(max_chunks)]
+        shuffled = list(chunks)
+        random.shuffle(shuffled)
+        return shuffled
+
+    sampled = []
+    for i in range(max_chunks):
+        start = int(i * len(chunks) / max_chunks)
+        end = int((i + 1) * len(chunks) / max_chunks)
+        bucket = chunks[start:end]
+        if bucket:
+            sampled.append(random.choice(bucket))
+    return sampled
+
+
+def _load_question_history(subjects: list[str], limit: int = 25) -> list[str]:
+    """Load recent previously asked questions for the given subjects."""
+    if not QUESTION_HISTORY_FILE.exists():
+        return []
+    try:
+        data = read_pdfs.json.loads(QUESTION_HISTORY_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+    seen = set()
+    recent = []
+    for subj in subjects:
+        for q_text in reversed(data.get(subj, [])):
+            if q_text not in seen:
+                seen.add(q_text)
+                recent.append(q_text)
+                if len(recent) >= limit:
+                    return recent
+    return recent
+
+
+def _append_question_history(
+    subjects: list[str],
+    new_questions: list[str],
+    max_per_subject: int = 50,
+) -> None:
+    """Append newly generated questions to each selected subject's history file."""
+    QUIZZES_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        data = (
+            read_pdfs.json.loads(QUESTION_HISTORY_FILE.read_text(encoding="utf-8"))
+            if QUESTION_HISTORY_FILE.exists()
+            else {}
+        )
+    except Exception:
+        data = {}
+
+    for subj in subjects:
+        existing = data.get(subj, [])
+        for q_text in new_questions:
+            if q_text and q_text not in existing:
+                existing.append(q_text)
+        data[subj] = existing[-max_per_subject:]
+
+    QUESTION_HISTORY_FILE.write_text(
+        read_pdfs.json.dumps(data, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -267,6 +334,7 @@ def build_quiz_prompt(
     question_type: str,
     chunks: list[dict],
     topic: str = "",
+    previous_questions: list[str] | None = None,
 ) -> str:
     """Build a prompt instructing Gemini to return JSON-only quiz questions."""
     context_block = ""
@@ -285,6 +353,14 @@ def build_quiz_prompt(
 
     topic_line = f"Focus on this topic: {topic}\n" if topic else ""
 
+    history_block = ""
+    if previous_questions:
+        bullets = "\n".join(f"- {q}" for q in previous_questions)
+        history_block = (
+            "\nPREVIOUSLY ASKED QUESTIONS (do not repeat or closely paraphrase these):\n"
+            f"{bullets}\n"
+        )
+
     return f"""You are a study quiz generator. Create exactly {num_questions} questions using ONLY the context below.
 {topic_line}{type_rule}
 - Questions must be answerable strictly from the provided context. Do not use outside knowledge.
@@ -299,7 +375,7 @@ def build_quiz_prompt(
   - "explanation": one-line explanation citing the fact from the notes
   - "filename": exact source filename string
   - "page": integer source page number
-
+{history_block}
 CONTEXT:
 {context_block}
 JSON:"""
@@ -429,6 +505,74 @@ JSON:"""
             "feedback": str(entry.get("feedback", "")).strip(),
         })
     return graded
+
+
+def _sanitize_quiz_id(quiz_id: str) -> str:
+    """Allow only safe alphanumeric/dash/underscore quiz IDs."""
+    return re.sub(r"[^a-zA-Z0-9_-]", "", str(quiz_id or ""))
+
+
+def _save_quiz_state() -> None:
+    """Persist the active quiz state to quizzes/<quiz_id>.json."""
+    qid = _sanitize_quiz_id(st.session_state.get("quiz_id", ""))
+    if not qid or st.session_state.get("quiz_questions") is None:
+        return
+    QUIZZES_DIR.mkdir(parents=True, exist_ok=True)
+    graded = st.session_state.get("quiz_graded")
+    score = sum(g["points"] for g in graded) if graded is not None else None
+    payload = {
+        "id":            qid,
+        "questions":     st.session_state.quiz_questions,
+        "source_chunks": st.session_state.get("quiz_source_chunks", []),
+        "user_answers":  {
+            str(k): v for k, v in st.session_state.get("quiz_user_answers", {}).items()
+        },
+        "current_idx":   st.session_state.get("quiz_idx", 0),
+        "score":         score,
+        "graded":        graded,
+    }
+    (QUIZZES_DIR / f"{qid}.json").write_text(
+        read_pdfs.json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def _load_quiz_state(quiz_id: str) -> bool:
+    """Restore quiz state from quizzes/<quiz_id>.json into st.session_state."""
+    qid = _sanitize_quiz_id(quiz_id)
+    if not qid:
+        return False
+    path = QUIZZES_DIR / f"{qid}.json"
+    if not path.exists():
+        return False
+    try:
+        data = read_pdfs.json.loads(path.read_text(encoding="utf-8"))
+        questions = data.get("questions")
+        if not isinstance(questions, list) or not questions:
+            return False
+        st.session_state.quiz_id = qid
+        st.session_state.quiz_questions = questions
+        st.session_state.quiz_source_chunks = data.get("source_chunks", [])
+        st.session_state.quiz_idx = int(data.get("current_idx", 0))
+        st.session_state.quiz_user_answers = {
+            int(k): v for k, v in (data.get("user_answers") or {}).items()
+        }
+        st.session_state.quiz_graded = data.get("graded")
+        return True
+    except Exception:
+        return False
+
+
+def _find_last_quiz_id() -> str | None:
+    """Return the quiz ID of the most recently modified file in quizzes/."""
+    if not QUIZZES_DIR.exists():
+        return None
+    files = sorted(
+        (p for p in QUIZZES_DIR.glob("*.json") if p.name != QUESTION_HISTORY_FILE.name),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return files[0].stem if files else None
 
 
 # ── Sidebar: Upload, Subject Selection, Settings & Library View ───────────────
@@ -767,6 +911,8 @@ with tab_explain:
                     _handle_api_error(exc)
 
 with tab_quiz:
+    if "quiz_id" not in st.session_state:
+        st.session_state.quiz_id = None
     if "quiz_questions" not in st.session_state:
         st.session_state.quiz_questions = None
     if "quiz_source_chunks" not in st.session_state:
@@ -777,6 +923,10 @@ with tab_quiz:
         st.session_state.quiz_user_answers = {}
     if "quiz_graded" not in st.session_state:
         st.session_state.quiz_graded = None
+
+    # Restore quiz from ?quiz=<id> query param on page reload
+    if st.session_state.quiz_questions is None and "quiz" in st.query_params:
+        _load_quiz_state(st.query_params["quiz"])
 
     if not has_any_files:
         st.info("Upload files to get started")
@@ -810,7 +960,25 @@ with tab_quiz:
                 key="quiz_type",
             )
 
-        if st.button("Generate quiz", type="primary", key="quiz_gen_btn"):
+        last_quiz_id = _find_last_quiz_id()
+        col_gen, col_resume = st.columns(2)
+        with col_gen:
+            gen_clicked = st.button("Generate quiz", type="primary", key="quiz_gen_btn")
+        with col_resume:
+            resume_clicked = st.button(
+                "Resume last quiz",
+                disabled=last_quiz_id is None,
+                key="quiz_resume_btn",
+            )
+
+        if resume_clicked and last_quiz_id:
+            if _load_quiz_state(last_quiz_id):
+                st.query_params["quiz"] = last_quiz_id
+                st.rerun()
+            else:
+                st.warning("Could not load the last saved quiz.")
+
+        if gen_clicked:
             quiz_sig = _library_signature(tuple(quiz_subjects))
             quiz_index = build_search_index(quiz_sig, tuple(quiz_subjects))
 
@@ -835,13 +1003,15 @@ with tab_quiz:
                                 quiz_index[0], max_chunks=12
                             )
 
+                        prev_questions = _load_question_history(quiz_subjects)
                         prompt = build_quiz_prompt(
                             num_questions=int(num_questions),
                             question_type=quiz_type,
                             chunks=chosen_chunks,
                             topic=clean_topic,
+                            previous_questions=prev_questions,
                         )
-                        raw_json = read_pdfs.generate(prompt)
+                        raw_json = read_pdfs.generate(prompt, temperature=QUIZ_TEMPERATURE)
                         parsed = parse_quiz_json(raw_json)
 
                     if parsed is None:
@@ -850,11 +1020,17 @@ with tab_quiz:
                             "Please click 'Generate quiz' to try again."
                         )
                     else:
+                        _append_question_history(
+                            quiz_subjects, [q["question"] for q in parsed]
+                        )
+                        st.session_state.quiz_id = uuid.uuid4().hex[:8]
                         st.session_state.quiz_questions = parsed
                         st.session_state.quiz_source_chunks = chosen_chunks
                         st.session_state.quiz_idx = 0
                         st.session_state.quiz_user_answers = {}
                         st.session_state.quiz_graded = None
+                        st.query_params["quiz"] = st.session_state.quiz_id
+                        _save_quiz_state()
                         st.rerun()
                 except Exception as exc:
                     _handle_api_error(exc)
@@ -890,6 +1066,7 @@ with tab_quiz:
 
             if not is_last:
                 st.session_state.quiz_idx += 1
+                _save_quiz_state()
                 st.rerun()
             else:
                 # Grade MC in code; grade all short answers in one API call
@@ -962,6 +1139,7 @@ with tab_quiz:
                         })
 
                 st.session_state.quiz_graded = graded_all
+                _save_quiz_state()
                 st.rerun()
 
     else:
@@ -998,16 +1176,19 @@ with tab_quiz:
 
         col_retry, col_new = st.columns(2)
         with col_retry:
-            if st.button("Try again", key="quiz_retry_btn"):
+            if st.button("Retake same questions", key="quiz_retry_btn"):
                 st.session_state.quiz_idx = 0
                 st.session_state.quiz_user_answers = {}
                 st.session_state.quiz_graded = None
+                _save_quiz_state()
                 st.rerun()
         with col_new:
             if st.button("New quiz", type="primary", key="quiz_new_btn"):
+                st.session_state.quiz_id = None
                 st.session_state.quiz_questions = None
                 st.session_state.quiz_source_chunks = []
                 st.session_state.quiz_idx = 0
                 st.session_state.quiz_user_answers = {}
                 st.session_state.quiz_graded = None
+                st.query_params.pop("quiz", None)
                 st.rerun()
