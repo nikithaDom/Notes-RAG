@@ -243,6 +243,165 @@ def _handle_api_error(exc: Exception):
         st.error(f"Could not generate a response: {exc}")
 
 
+QUIZ_TOP_K = 10
+
+
+def _sample_subject_chunks(chunks: list[dict], max_chunks: int = 12) -> list[dict]:
+    """Pick up to max_chunks evenly spaced chunks across the selected subjects."""
+    if len(chunks) <= max_chunks:
+        return list(chunks)
+    step = len(chunks) / max_chunks
+    return [chunks[int(i * step)] for i in range(max_chunks)]
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    """Remove optional markdown code fences around JSON."""
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def build_quiz_prompt(
+    num_questions: int,
+    question_type: str,
+    chunks: list[dict],
+    topic: str = "",
+) -> str:
+    """Build a prompt instructing Gemini to return JSON-only quiz questions."""
+    context_block = ""
+    for rank, chunk in enumerate(chunks, start=1):
+        context_block += (
+            f"[Source {rank}] File: {chunk['filename']} | Page: {chunk['page']}\n"
+            f"{chunk['text']}\n\n"
+        )
+
+    if question_type == "Multiple choice":
+        type_rule = 'Every question MUST have "type": "multiple_choice" with 4 options.'
+    elif question_type == "Short answer":
+        type_rule = 'Every question MUST have "type": "short_answer" with "options": [].'
+    else:
+        type_rule = 'Mix "multiple_choice" (4 options) and "short_answer" ("options": []).'
+
+    topic_line = f"Focus on this topic: {topic}\n" if topic else ""
+
+    return f"""You are a study quiz generator. Create exactly {num_questions} questions using ONLY the context below.
+{topic_line}{type_rule}
+- Questions must be answerable strictly from the provided context. Do not use outside knowledge.
+- Return ONLY a valid JSON array (no markdown fences, no extra text).
+- Each object in the JSON array must have these exact keys:
+  - "question": string
+  - "type": "multiple_choice" or "short_answer"
+  - "options": array of 4 option strings for multiple_choice, or [] for short_answer
+  - "correct_answer": exact matching string from options for multiple_choice, or "" for short_answer
+  - "model_answer": concise correct answer for short_answer, or "" for multiple_choice
+  - "explanation": one-line explanation citing the fact from the notes
+  - "filename": exact source filename string
+  - "page": integer source page number
+
+CONTEXT:
+{context_block}
+JSON:"""
+
+
+def parse_quiz_json(raw_text: str) -> list[dict] | None:
+    """Safely parse the quiz JSON list. Returns None if invalid."""
+    cleaned = _strip_json_fences(raw_text)
+    try:
+        data = read_pdfs.json.loads(cleaned)
+    except Exception:
+        match = re.search(r"\[.*\]", cleaned, flags=re.DOTALL)
+        if not match:
+            return None
+        try:
+            data = read_pdfs.json.loads(match.group(0))
+        except Exception:
+            return None
+
+    if isinstance(data, dict) and isinstance(data.get("questions"), list):
+        data = data["questions"]
+
+    if not isinstance(data, list) or not data:
+        return None
+
+    parsed = []
+    for item in data:
+        if not isinstance(item, dict):
+            return None
+        q_text = str(item.get("question", "")).strip()
+        q_type = str(item.get("type", "")).strip()
+        if not q_text or q_type not in ("multiple_choice", "short_answer"):
+            return None
+        options = item.get("options") or []
+        if q_type == "multiple_choice" and (not isinstance(options, list) or len(options) < 2):
+            return None
+        parsed.append({
+            "question":       q_text,
+            "type":           q_type,
+            "options":        [str(o) for o in options],
+            "correct_answer": str(item.get("correct_answer", "")).strip(),
+            "model_answer":   str(item.get("model_answer", "")).strip(),
+            "explanation":    str(item.get("explanation", "")).strip(),
+            "filename":       str(item.get("filename", "")).strip(),
+            "page":           item.get("page", ""),
+        })
+    return parsed
+
+
+def grade_short_answers(
+    short_items: list[dict],
+    source_chunks: list[dict],
+) -> list[dict]:
+    """
+    Grade all short-answer questions in one Gemini API call, comparing the
+    user's answer to the model answer and the source text.
+    Returns a list of {"correct": bool, "feedback": str} in the same order.
+    """
+    chunk_lookup = {
+        (c["filename"], str(c["page"])): c["text"]
+        for c in source_chunks
+    }
+    items_block = ""
+    for i, item in enumerate(short_items, start=1):
+        src_text = chunk_lookup.get(
+            (item["filename"], str(item["page"])),
+            "(source chunk text unavailable)",
+        )
+        items_block += (
+            f"[Item {i}]\n"
+            f"Question: {item['question']}\n"
+            f"Model answer: {item['model_answer']}\n"
+            f"Source ({item['filename']} p.{item['page']}): {src_text}\n"
+            f"Student answer: {item['user_answer'] or '(blank)'}\n\n"
+        )
+
+    prompt = f"""You are a fair study quiz grader.
+Grade each student answer against the model answer and source text.
+Return ONLY a valid JSON array of {len(short_items)} objects in the same order.
+Each object must have:
+- "correct": true or false
+- "feedback": one short sentence explaining why
+
+ITEMS:
+{items_block}
+JSON:"""
+
+    raw = read_pdfs.generate(prompt)
+    cleaned = _strip_json_fences(raw)
+    data = read_pdfs.json.loads(cleaned)
+    if isinstance(data, dict) and isinstance(data.get("results"), list):
+        data = data["results"]
+    if not isinstance(data, list) or len(data) != len(short_items):
+        raise ValueError("Grader returned unexpected JSON shape.")
+    return [
+        {
+            "correct":  bool(entry.get("correct", False)),
+            "feedback": str(entry.get("feedback", "")).strip(),
+        }
+        for entry in data
+    ]
+
+
 # ── Sidebar: Upload, Subject Selection, Settings & Library View ───────────────
 with st.sidebar:
     st.header("Upload PDFs")
@@ -579,4 +738,226 @@ with tab_explain:
                     _handle_api_error(exc)
 
 with tab_quiz:
-    st.info("Quiz mode is coming soon.")
+    if "quiz_questions" not in st.session_state:
+        st.session_state.quiz_questions = None
+    if "quiz_source_chunks" not in st.session_state:
+        st.session_state.quiz_source_chunks = []
+    if "quiz_idx" not in st.session_state:
+        st.session_state.quiz_idx = 0
+    if "quiz_user_answers" not in st.session_state:
+        st.session_state.quiz_user_answers = {}
+    if "quiz_graded" not in st.session_state:
+        st.session_state.quiz_graded = None
+
+    if not has_any_files:
+        st.info("Upload files to get started")
+    elif st.session_state.quiz_questions is None:
+        # ── Setup screen ──────────────────────────────────────────────────────
+        quiz_subjects = st.multiselect(
+            "Subjects",
+            options=subjects,
+            default=selected_subjects if selected_subjects else subjects,
+            key="quiz_subjects",
+        )
+        quiz_topic = st.text_input(
+            "Topic (optional)",
+            placeholder="Enter a topic from your notes (optional)",
+            key="quiz_topic",
+        )
+        col_num, col_type = st.columns(2)
+        with col_num:
+            num_questions = st.number_input(
+                "Number of questions",
+                min_value=1,
+                max_value=15,
+                value=5,
+                step=1,
+                key="quiz_num",
+            )
+        with col_type:
+            quiz_type = st.selectbox(
+                "Question type",
+                options=["Multiple choice", "Short answer", "Mixed"],
+                key="quiz_type",
+            )
+
+        if st.button("Generate quiz", type="primary", key="quiz_gen_btn"):
+            quiz_sig = _library_signature(tuple(quiz_subjects))
+            quiz_index = build_search_index(quiz_sig, tuple(quiz_subjects))
+
+            if quiz_index is None:
+                st.warning(
+                    "The selected subjects have no readable chunks. "
+                    "Select another subject or upload a text-based PDF."
+                )
+            else:
+                clean_topic = quiz_topic.strip()
+                try:
+                    with st.spinner("Generating quiz from your notes..."):
+                        if clean_topic:
+                            retrieved = read_pdfs.retrieve(
+                                clean_topic,
+                                top_k=QUIZ_TOP_K,
+                                index=quiz_index,
+                            )
+                            chosen_chunks = [c for c, _ in retrieved]
+                        else:
+                            chosen_chunks = _sample_subject_chunks(
+                                quiz_index[0], max_chunks=12
+                            )
+
+                        prompt = build_quiz_prompt(
+                            num_questions=int(num_questions),
+                            question_type=quiz_type,
+                            chunks=chosen_chunks,
+                            topic=clean_topic,
+                        )
+                        raw_json = read_pdfs.generate(prompt)
+                        parsed = parse_quiz_json(raw_json)
+
+                    if parsed is None:
+                        st.warning(
+                            "Could not parse the generated quiz JSON. "
+                            "Please click 'Generate quiz' to try again."
+                        )
+                    else:
+                        st.session_state.quiz_questions = parsed
+                        st.session_state.quiz_source_chunks = chosen_chunks
+                        st.session_state.quiz_idx = 0
+                        st.session_state.quiz_user_answers = {}
+                        st.session_state.quiz_graded = None
+                        st.rerun()
+                except Exception as exc:
+                    _handle_api_error(exc)
+
+    elif st.session_state.quiz_graded is None:
+        # ── Active quiz: one question at a time ───────────────────────────────
+        questions = st.session_state.quiz_questions
+        idx = st.session_state.quiz_idx
+        q = questions[idx]
+
+        st.progress((idx + 1) / len(questions))
+        st.caption(f"Question {idx + 1} of {len(questions)}")
+        st.subheader(q["question"])
+
+        if q["type"] == "multiple_choice":
+            user_ans = st.radio(
+                "Choose an answer:",
+                options=q["options"],
+                key=f"quiz_input_{idx}",
+            )
+        else:
+            user_ans = st.text_area(
+                "Your answer:",
+                placeholder="Type your answer here...",
+                key=f"quiz_input_{idx}",
+            )
+
+        is_last = idx == len(questions) - 1
+        btn_label = "Finish quiz" if is_last else "Next"
+
+        if st.button(btn_label, type="primary", key=f"quiz_next_{idx}"):
+            st.session_state.quiz_user_answers[idx] = user_ans or ""
+
+            if not is_last:
+                st.session_state.quiz_idx += 1
+                st.rerun()
+            else:
+                # Grade MC in code; grade all short answers in one API call
+                short_indices = [
+                    i for i, item in enumerate(questions)
+                    if item["type"] == "short_answer"
+                ]
+                short_grades = {}
+                if short_indices:
+                    short_payload = [
+                        {
+                            "question":     questions[i]["question"],
+                            "model_answer": questions[i]["model_answer"],
+                            "filename":     questions[i]["filename"],
+                            "page":         questions[i]["page"],
+                            "user_answer":  st.session_state.quiz_user_answers.get(i, ""),
+                        }
+                        for i in short_indices
+                    ]
+                    try:
+                        with st.spinner("Grading your short answers..."):
+                            graded_list = grade_short_answers(
+                                short_payload, st.session_state.quiz_source_chunks
+                            )
+                        for i, g in zip(short_indices, graded_list):
+                            short_grades[i] = g
+                    except Exception as exc:
+                        _handle_api_error(exc)
+                        st.stop()
+
+                graded_all = []
+                for i, item in enumerate(questions):
+                    u_ans = st.session_state.quiz_user_answers.get(i, "").strip()
+                    if item["type"] == "multiple_choice":
+                        is_ok = u_ans.lower() == item["correct_answer"].strip().lower()
+                        graded_all.append({
+                            "question":       item["question"],
+                            "type":           item["type"],
+                            "user_answer":    u_ans or "(blank)",
+                            "expected":       item["correct_answer"],
+                            "correct":        is_ok,
+                            "explanation":    item["explanation"],
+                            "feedback":       "",
+                            "filename":       item["filename"],
+                            "page":           item["page"],
+                        })
+                    else:
+                        g = short_grades.get(i, {"correct": False, "feedback": ""})
+                        graded_all.append({
+                            "question":       item["question"],
+                            "type":           item["type"],
+                            "user_answer":    u_ans or "(blank)",
+                            "expected":       item["model_answer"],
+                            "correct":        g["correct"],
+                            "explanation":    item["explanation"],
+                            "feedback":       g["feedback"],
+                            "filename":       item["filename"],
+                            "page":           item["page"],
+                        })
+
+                st.session_state.quiz_graded = graded_all
+                st.rerun()
+
+    else:
+        # ── Results screen ────────────────────────────────────────────────────
+        graded = st.session_state.quiz_graded
+        score = sum(1 for g in graded if g["correct"])
+        total_q = len(graded)
+        pct = (score / total_q * 100) if total_q else 0.0
+
+        st.subheader(f"Score: {score} / {total_q} ({pct:.0f}%)")
+
+        for i, g in enumerate(graded, start=1):
+            badge = "✅ Correct" if g["correct"] else "❌ Incorrect"
+            st.markdown(f"**Q{i}. {g['question']}** — {badge}")
+            st.write(f"- Your answer: {g['user_answer']}")
+            st.write(f"- Correct answer: {g['expected']}")
+            if g["feedback"]:
+                st.write(f"- Grader feedback: {g['feedback']}")
+            if g["explanation"]:
+                st.write(f"- Explanation: {g['explanation']}")
+            st.caption(f"Source: {g['filename']} — Page {g['page']}")
+            if i < total_q:
+                st.divider()
+
+        col_retry, col_new = st.columns(2)
+        with col_retry:
+            if st.button("Try again", key="quiz_retry_btn"):
+                st.session_state.quiz_idx = 0
+                st.session_state.quiz_user_answers = {}
+                st.session_state.quiz_graded = None
+                st.rerun()
+        with col_new:
+            if st.button("New quiz", type="primary", key="quiz_new_btn"):
+                st.session_state.quiz_questions = None
+                st.session_state.quiz_source_chunks = []
+                st.session_state.quiz_idx = 0
+                st.session_state.quiz_user_answers = {}
+                st.session_state.quiz_graded = None
+                st.rerun()
