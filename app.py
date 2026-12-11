@@ -295,6 +295,7 @@ def build_quiz_prompt(
   - "options": array of 4 option strings for multiple_choice, or [] for short_answer
   - "correct_answer": exact matching string from options for multiple_choice, or "" for short_answer
   - "model_answer": concise correct answer for short_answer, or "" for multiple_choice
+  - "key_points": array of 2 to 4 short key points a full answer should contain (or [] for multiple_choice)
   - "explanation": one-line explanation citing the fact from the notes
   - "filename": exact source filename string
   - "page": integer source page number
@@ -341,11 +342,29 @@ def parse_quiz_json(raw_text: str) -> list[dict] | None:
             "options":        [str(o) for o in options],
             "correct_answer": str(item.get("correct_answer", "")).strip(),
             "model_answer":   str(item.get("model_answer", "")).strip(),
+            "key_points":     [str(k).strip() for k in (item.get("key_points") or []) if str(k).strip()],
             "explanation":    str(item.get("explanation", "")).strip(),
             "filename":       str(item.get("filename", "")).strip(),
             "page":           item.get("page", ""),
         })
     return parsed
+
+
+VERDICT_POINTS = {
+    "correct":           1.0,
+    "partially_correct": 0.5,
+    "incorrect":         0.0,
+}
+
+
+def _normalize_verdict(raw_verdict: str) -> str:
+    """Map model verdict strings to 'correct', 'partially_correct', or 'incorrect'."""
+    v = str(raw_verdict or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if v == "correct":
+        return "correct"
+    if v in ("partially_correct", "partial"):
+        return "partially_correct"
+    return "incorrect"
 
 
 def grade_short_answers(
@@ -354,8 +373,8 @@ def grade_short_answers(
 ) -> list[dict]:
     """
     Grade all short-answer questions in one Gemini API call, comparing the
-    user's answer to the model answer and the source text.
-    Returns a list of {"correct": bool, "feedback": str} in the same order.
+    user's answer to the key points, model answer, and source text.
+    Returns a list of {verdict, points, covered, missed, feedback} in order.
     """
     chunk_lookup = {
         (c["filename"], str(c["page"])): c["text"]
@@ -367,20 +386,25 @@ def grade_short_answers(
             (item["filename"], str(item["page"])),
             "(source chunk text unavailable)",
         )
+        kps = item.get("key_points") or []
+        kp_text = "; ".join(kps) if kps else "(none listed)"
         items_block += (
             f"[Item {i}]\n"
             f"Question: {item['question']}\n"
+            f"Key points: {kp_text}\n"
             f"Model answer: {item['model_answer']}\n"
             f"Source ({item['filename']} p.{item['page']}): {src_text}\n"
             f"Student answer: {item['user_answer'] or '(blank)'}\n\n"
         )
 
     prompt = f"""You are a fair study quiz grader.
-Grade each student answer against the model answer and source text.
+Compare each student answer to the key points, model answer, and source text.
 Return ONLY a valid JSON array of {len(short_items)} objects in the same order.
-Each object must have:
-- "correct": true or false
-- "feedback": one short sentence explaining why
+Each object must have these exact keys:
+- "verdict": "correct", "partially_correct", or "incorrect"
+- "covered": array of key points the student covered
+- "missed": array of key points the student missed
+- "feedback": one short sentence of feedback
 
 ITEMS:
 {items_block}
@@ -393,13 +417,18 @@ JSON:"""
         data = data["results"]
     if not isinstance(data, list) or len(data) != len(short_items):
         raise ValueError("Grader returned unexpected JSON shape.")
-    return [
-        {
-            "correct":  bool(entry.get("correct", False)),
+
+    graded = []
+    for entry in data:
+        verdict = _normalize_verdict(entry.get("verdict", "incorrect"))
+        graded.append({
+            "verdict":  verdict,
+            "points":   VERDICT_POINTS[verdict],
+            "covered":  [str(x).strip() for x in (entry.get("covered") or []) if str(x).strip()],
+            "missed":   [str(x).strip() for x in (entry.get("missed") or []) if str(x).strip()],
             "feedback": str(entry.get("feedback", "")).strip(),
-        }
-        for entry in data
-    ]
+        })
+    return graded
 
 
 # ── Sidebar: Upload, Subject Selection, Settings & Library View ───────────────
@@ -873,6 +902,7 @@ with tab_quiz:
                     short_payload = [
                         {
                             "question":     questions[i]["question"],
+                            "key_points":   questions[i].get("key_points", []),
                             "model_answer": questions[i]["model_answer"],
                             "filename":     questions[i]["filename"],
                             "page":         questions[i]["page"],
@@ -896,25 +926,35 @@ with tab_quiz:
                     u_ans = st.session_state.quiz_user_answers.get(i, "").strip()
                     if item["type"] == "multiple_choice":
                         is_ok = u_ans.lower() == item["correct_answer"].strip().lower()
+                        verdict = "correct" if is_ok else "incorrect"
                         graded_all.append({
                             "question":       item["question"],
                             "type":           item["type"],
                             "user_answer":    u_ans or "(blank)",
                             "expected":       item["correct_answer"],
-                            "correct":        is_ok,
+                            "verdict":        verdict,
+                            "points":         VERDICT_POINTS[verdict],
+                            "covered":        [],
+                            "missed":         [],
                             "explanation":    item["explanation"],
                             "feedback":       "",
                             "filename":       item["filename"],
                             "page":           item["page"],
                         })
                     else:
-                        g = short_grades.get(i, {"correct": False, "feedback": ""})
+                        g = short_grades.get(
+                            i,
+                            {"verdict": "incorrect", "points": 0.0, "covered": [], "missed": [], "feedback": ""},
+                        )
                         graded_all.append({
                             "question":       item["question"],
                             "type":           item["type"],
                             "user_answer":    u_ans or "(blank)",
                             "expected":       item["model_answer"],
-                            "correct":        g["correct"],
+                            "verdict":        g["verdict"],
+                            "points":         g["points"],
+                            "covered":        g["covered"],
+                            "missed":         g["missed"],
                             "explanation":    item["explanation"],
                             "feedback":       g["feedback"],
                             "filename":       item["filename"],
@@ -927,19 +967,29 @@ with tab_quiz:
     else:
         # ── Results screen ────────────────────────────────────────────────────
         graded = st.session_state.quiz_graded
-        score = sum(1 for g in graded if g["correct"])
+        score = sum(g["points"] for g in graded)
         total_q = len(graded)
         pct = (score / total_q * 100) if total_q else 0.0
 
-        st.subheader(f"Score: {score} / {total_q} ({pct:.0f}%)")
+        st.subheader(f"Score: {score:g} / {total_q} ({pct:.0f}%)")
+
+        verdict_badges = {
+            "correct":           "✅ Correct (1 pt)",
+            "partially_correct": "🟡 Partially correct (0.5 pt)",
+            "incorrect":         "❌ Incorrect (0 pt)",
+        }
 
         for i, g in enumerate(graded, start=1):
-            badge = "✅ Correct" if g["correct"] else "❌ Incorrect"
+            badge = verdict_badges.get(g["verdict"], "❌ Incorrect (0 pt)")
             st.markdown(f"**Q{i}. {g['question']}** — {badge}")
             st.write(f"- Your answer: {g['user_answer']}")
             st.write(f"- Correct answer: {g['expected']}")
+            if g["covered"]:
+                st.write(f"- Covered key points: {', '.join(g['covered'])}")
+            if g["missed"]:
+                st.write(f"- Missed key points: {', '.join(g['missed'])}")
             if g["feedback"]:
-                st.write(f"- Grader feedback: {g['feedback']}")
+                st.write(f"- Feedback: {g['feedback']}")
             if g["explanation"]:
                 st.write(f"- Explanation: {g['explanation']}")
             st.caption(f"Source: {g['filename']} — Page {g['page']}")
