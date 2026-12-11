@@ -158,15 +158,18 @@ EXPLAIN_STYLES = [
     "Step by step",
 ]
 EXPLAIN_TOP_K = 9
+MAX_HISTORY_TURNS = 6
 
 
 def build_explain_prompt(
-    topic: str,
+    query: str,
     style: str,
     results,
     allow_outside: bool,
+    history: list[dict] | None = None,
+    original_topic: str | None = None,
 ) -> str:
-    """Build an explanation prompt grounded in retrieved chunks."""
+    """Build an explanation or follow-up prompt grounded in retrieved chunks."""
     context_block = ""
     for rank, (chunk, _) in enumerate(results, start=1):
         context_block += (
@@ -188,12 +191,27 @@ def build_explain_prompt(
             '- Say "I don\'t know based on these notes." only if the context has nothing relevant.'
         )
 
-    return f"""You are a study assistant. Explain the topic below in this style: {style}.
+    history_block = ""
+    if history:
+        recent = history[-(MAX_HISTORY_TURNS * 2) :]
+        lines = []
+        for msg in recent:
+            speaker = "Student" if msg["role"] == "user" else "Assistant"
+            lines.append(f"{speaker}: {msg['content']}")
+        history_block = "RECENT CONVERSATION:\n" + "\n".join(lines) + "\n\n"
+
+    topic_header = (
+        f"ORIGINAL TOPIC: {original_topic}\nFOLLOW-UP: {query}"
+        if original_topic and history
+        else f"TOPIC: {query}"
+    )
+
+    return f"""You are a study assistant. Answer and explain in this style: {style}.
 {grounding_rules}
 
 CONTEXT:
 {context_block}
-TOPIC: {topic}
+{history_block}{topic_header}
 
 EXPLANATION:"""
 
@@ -400,6 +418,13 @@ with tab_ask:
                     _handle_api_error(exc)
 
 with tab_explain:
+    if "explain_messages" not in st.session_state:
+        st.session_state.explain_messages = []
+    if "explain_active_topic" not in st.session_state:
+        st.session_state.explain_active_topic = None
+    if "explain_prev_subjects" not in st.session_state:
+        st.session_state.explain_prev_subjects = None
+
     if not has_any_files:
         st.info("Upload files to get started")
     else:
@@ -409,6 +434,16 @@ with tab_explain:
             default=selected_subjects if selected_subjects else subjects,
             key="explain_subjects",
         )
+
+        # Clear conversation automatically when the selected subjects change
+        curr_subjects_tuple = tuple(explain_subjects)
+        if st.session_state.explain_prev_subjects is None:
+            st.session_state.explain_prev_subjects = curr_subjects_tuple
+        elif curr_subjects_tuple != st.session_state.explain_prev_subjects:
+            st.session_state.explain_messages = []
+            st.session_state.explain_active_topic = None
+            st.session_state.explain_prev_subjects = curr_subjects_tuple
+
         topic = st.text_input(
             "Topic",
             placeholder="Enter a topic from your notes",
@@ -436,10 +471,19 @@ with tab_explain:
 
         chosen_style = custom_style.strip() if custom_style.strip() else dropdown_style
 
-        if st.button("Explain", type="primary", key="explain_btn"):
-            explain_sig = _library_signature(tuple(explain_subjects))
-            explain_index = build_search_index(explain_sig, tuple(explain_subjects))
+        col_explain_btn, col_new_btn = st.columns([1, 1])
+        with col_explain_btn:
+            start_explain = st.button("Explain", type="primary", key="explain_btn")
+        with col_new_btn:
+            if st.button("New topic", key="new_topic_btn"):
+                st.session_state.explain_messages = []
+                st.session_state.explain_active_topic = None
+                st.rerun()
 
+        explain_sig = _library_signature(curr_subjects_tuple)
+        explain_index = build_search_index(explain_sig, curr_subjects_tuple)
+
+        if start_explain:
             if explain_index is None:
                 st.warning(
                     "The selected subjects have no readable chunks. "
@@ -448,26 +492,89 @@ with tab_explain:
             elif not topic.strip():
                 st.info("Please enter a topic to explain.")
             else:
+                clean_topic = topic.strip()
                 try:
-                    with st.spinner(f"Explaining '{topic.strip()}' ({chosen_style})..."):
+                    with st.spinner(f"Explaining '{clean_topic}' ({chosen_style})..."):
                         results = read_pdfs.retrieve(
-                            topic.strip(),
+                            clean_topic,
                             top_k=EXPLAIN_TOP_K,
                             index=explain_index,
                         )
                         prompt = build_explain_prompt(
-                            topic.strip(), chosen_style, results, allow_outside
+                            query=clean_topic,
+                            style=chosen_style,
+                            results=results,
+                            allow_outside=allow_outside,
+                            history=[],
+                            original_topic=clean_topic,
                         )
                         explanation = read_pdfs.generate(prompt)
                         sources = [
                             (c["filename"], c["page"], c["text"])
                             for c, _ in results
                         ]
+                    st.session_state.explain_active_topic = clean_topic
+                    st.session_state.explain_messages = [
+                        {"role": "user", "content": clean_topic},
+                        {"role": "assistant", "content": explanation, "sources": sources},
+                    ]
+                except Exception as exc:
+                    _handle_api_error(exc)
 
-                    st.subheader("Explanation")
-                    st.write(explanation)
-                    _show_sources(sources)
+        # Render chat history
+        for msg in st.session_state.explain_messages:
+            with st.chat_message(msg["role"]):
+                st.write(msg["content"])
+                if msg["role"] == "assistant" and msg.get("sources"):
+                    _show_sources(msg["sources"])
 
+        # Follow-up input
+        followup = st.chat_input(
+            "Ask a follow-up question...",
+            key="explain_chat_input",
+        )
+        if followup and followup.strip():
+            clean_followup = followup.strip()
+            if explain_index is None:
+                st.warning(
+                    "The selected subjects have no readable chunks. "
+                    "Select another subject or upload a text-based PDF."
+                )
+            else:
+                orig_topic = st.session_state.explain_active_topic or clean_followup
+                is_first = st.session_state.explain_active_topic is None
+                search_query = (
+                    clean_followup if is_first else f"{orig_topic} {clean_followup}"
+                )
+                try:
+                    with st.spinner("Searching notes and replying..."):
+                        results = read_pdfs.retrieve(
+                            search_query,
+                            top_k=EXPLAIN_TOP_K,
+                            index=explain_index,
+                        )
+                        prompt = build_explain_prompt(
+                            query=clean_followup,
+                            style=chosen_style,
+                            results=results,
+                            allow_outside=allow_outside,
+                            history=st.session_state.explain_messages,
+                            original_topic=orig_topic,
+                        )
+                        reply = read_pdfs.generate(prompt)
+                        sources = [
+                            (c["filename"], c["page"], c["text"])
+                            for c, _ in results
+                        ]
+                    if is_first:
+                        st.session_state.explain_active_topic = clean_followup
+                    st.session_state.explain_messages.append(
+                        {"role": "user", "content": clean_followup}
+                    )
+                    st.session_state.explain_messages.append(
+                        {"role": "assistant", "content": reply, "sources": sources}
+                    )
+                    st.rerun()
                 except Exception as exc:
                     _handle_api_error(exc)
 
