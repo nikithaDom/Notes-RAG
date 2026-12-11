@@ -234,7 +234,7 @@ with st.sidebar:
     chosen_option = st.selectbox("Target subject", options=subject_options)
 
     if chosen_option == "+ New subject":
-        new_subject_raw = st.text_input("New subject name", placeholder="e.g., Operating Systems")
+        new_subject_raw = st.text_input("New subject name", placeholder="Enter a subject name")
         target_subject = _sanitize_subject(new_subject_raw)
     else:
         target_subject = chosen_option
@@ -374,7 +374,7 @@ with tab_ask:
     else:
         question = st.text_input(
             "Ask a question about your notes:",
-            placeholder="e.g., What fields make up the 14-bit control word?",
+            placeholder="Enter a question about your notes",
         )
 
         if st.button("Ask", type="primary"):
@@ -411,7 +411,7 @@ with tab_explain:
         )
         topic = st.text_input(
             "Topic",
-            placeholder="e.g., Interrupt cycle, Direct cache mapping, RISC vs CISC",
+            placeholder="Enter a topic from your notes",
             key="explain_topic",
         )
         col_style, col_custom = st.columns(2)
@@ -424,7 +424,7 @@ with tab_explain:
         with col_custom:
             custom_style = st.text_input(
                 "Custom style (overrides dropdown if filled)",
-                placeholder="e.g., Bullet summary, Teacher to beginner",
+                placeholder="Enter a custom style (optional)",
                 key="explain_custom_style",
             )
 
