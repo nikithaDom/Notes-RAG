@@ -1,0 +1,354 @@
+"""
+app.py
+------
+Streamlit UI for the persistent Notes RAG library.
+
+Features:
+  - Persistent PDF library under library/<subject>/
+  - Per-file chunk + embedding cache keyed by SHA-256 file hash
+  - Sidebar for uploading, subject selection, settings, and library management
+  - Three tabs: Ask, Explain (placeholder), Quiz (placeholder)
+
+Run:
+    python -m streamlit run app.py
+"""
+
+import io
+import re
+import shutil
+import hashlib
+from pathlib import Path
+# pyrefly: ignore[missing-import]
+import numpy as np
+# pyrefly: ignore[missing-import]
+import streamlit as st
+# pyrefly: ignore[missing-import]
+from pypdf import PdfReader
+# pyrefly: ignore[missing-import]
+from rank_bm25 import BM25Okapi
+import read_pdfs
+
+
+LIBRARY_DIR    = Path("library")
+FILE_CACHE_DIR = Path("scratch/embed_cache/files")
+
+st.set_page_config(page_title="Notes RAG", page_icon="📚", layout="wide")
+st.title("Notes RAG Study Assistant")
+
+if "uploader_key" not in st.session_state:
+    st.session_state.uploader_key = 0
+if "upload_statuses" not in st.session_state:
+    st.session_state.upload_statuses = []
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+def _sanitize_subject(name: str) -> str:
+    """Clean a subject name so it is a safe folder name."""
+    cleaned = re.sub(r'[<>:"/\\|?*]+', "", name).strip()
+    return "" if cleaned in (".", "..") else cleaned
+
+
+def _list_subjects() -> list[str]:
+    """Return sorted subject folder names under library/."""
+    LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    return sorted(p.name for p in LIBRARY_DIR.iterdir() if p.is_dir())
+
+
+def _file_hash(data: bytes) -> str:
+    """Return SHA-256 hex digest of raw file bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _index_pdf_bytes(filename: str, raw_bytes: bytes):
+    """
+    Load chunks and embeddings for a PDF from per-file hash cache, or
+    chunk and embed once and save to cache.
+    Returns (chunks, embeddings, page_count, from_cache).
+    """
+    fhash       = _file_hash(raw_bytes)
+    chunks_path = FILE_CACHE_DIR / f"{fhash}.json"
+    emb_path    = FILE_CACHE_DIR / f"{fhash}.npy"
+
+    if chunks_path.exists() and emb_path.exists():
+        meta       = read_pdfs.json.loads(chunks_path.read_text(encoding="utf-8"))
+        chunks     = meta["chunks"]
+        page_count = meta["pages"]
+        for c in chunks:
+            c["filename"] = filename
+        embeddings = np.load(str(emb_path))
+        return chunks, embeddings, page_count, True
+
+    reader     = PdfReader(io.BytesIO(raw_bytes))
+    page_count = len(reader.pages)
+    chunks     = []
+    for page_num, page in enumerate(reader.pages, start=1):
+        raw_text = page.extract_text()
+        if not raw_text or not raw_text.strip():
+            continue
+        chunks.extend(read_pdfs.chunk_text(raw_text, filename, page_num))
+
+    if chunks:
+        embedder   = read_pdfs.get_embedder()
+        embeddings = embedder.encode(
+            [c["text"] for c in chunks],
+            show_progress_bar=False,
+            convert_to_numpy=True,
+        )
+    else:
+        embeddings = np.empty((0, 0), dtype=np.float32)
+
+    FILE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    chunks_path.write_text(
+        read_pdfs.json.dumps({"pages": page_count, "chunks": chunks}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    np.save(str(emb_path), embeddings)
+    return chunks, embeddings, page_count, False
+
+
+@st.cache_resource(max_entries=3)
+def get_preloaded_index():
+    """Load and cache the pre-loaded data/ PDF index."""
+    return read_pdfs.load_index()
+
+
+def _library_signature(subjects: tuple[str, ...]) -> str:
+    """Build a signature of current files in the selected subjects."""
+    hasher = hashlib.sha256()
+    for subj in sorted(subjects):
+        subj_dir = LIBRARY_DIR / subj
+        if not subj_dir.exists():
+            continue
+        for pdf_path in sorted(subj_dir.glob("*.pdf")):
+            stat = pdf_path.stat()
+            hasher.update(f"{subj}/{pdf_path.name}:{stat.st_size}:{stat.st_mtime_ns}".encode("utf-8"))
+    return hasher.hexdigest()
+
+
+@st.cache_resource(max_entries=3)
+def build_search_index(
+    signature: str,
+    selected_subjects: tuple[str, ...],
+    include_data: bool,
+):
+    """Build and cache (chunks, embeddings, bm25) for selected subjects + optional data/."""
+    all_chunks = []
+    emb_parts  = []
+
+    for subj in selected_subjects:
+        subj_dir = LIBRARY_DIR / subj
+        if not subj_dir.exists():
+            continue
+        for pdf_path in sorted(subj_dir.glob("*.pdf")):
+            chunks, embeddings, _, _ = _index_pdf_bytes(
+                pdf_path.name, pdf_path.read_bytes()
+            )
+            if chunks:
+                all_chunks.extend(chunks)
+                emb_parts.append(embeddings)
+
+    if include_data:
+        pre_chunks, pre_embeddings, _ = get_preloaded_index()
+        if pre_chunks:
+            all_chunks.extend(pre_chunks)
+            emb_parts.append(pre_embeddings)
+
+    if not all_chunks:
+        return None
+
+    combined_embeddings = (
+        np.vstack(emb_parts) if len(emb_parts) > 1 else emb_parts[0]
+    )
+    bm25 = BM25Okapi([read_pdfs.tokenize(c["text"]) for c in all_chunks])
+    return (all_chunks, combined_embeddings, bm25)
+
+
+# ── Sidebar: Upload, Subject Selection, Settings & Library View ───────────────
+with st.sidebar:
+    st.header("Upload PDFs")
+
+    subjects = _list_subjects()
+    subject_options = subjects + ["+ New subject"]
+    chosen_option = st.selectbox("Target subject", options=subject_options)
+
+    if chosen_option == "+ New subject":
+        new_subject_raw = st.text_input("New subject name", placeholder="e.g., Operating Systems")
+        target_subject = _sanitize_subject(new_subject_raw)
+    else:
+        target_subject = chosen_option
+
+    uploaded_files = st.file_uploader(
+        "Choose PDF files",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key=f"uploader_{st.session_state.uploader_key}",
+    )
+
+    col_save, col_clear = st.columns(2)
+    with col_save:
+        save_clicked = st.button("Save to library", type="primary", disabled=not uploaded_files)
+    with col_clear:
+        if st.button("Clear", disabled=not uploaded_files):
+            st.session_state.uploader_key += 1
+            st.rerun()
+
+    if save_clicked and uploaded_files:
+        if not target_subject:
+            st.error("Enter a valid subject name.")
+        else:
+            subj_dir = LIBRARY_DIR / target_subject
+            subj_dir.mkdir(parents=True, exist_ok=True)
+            existing_hashes = {
+                _file_hash(p.read_bytes()) for p in subj_dir.glob("*.pdf")
+            }
+
+            statuses = []
+            with st.spinner(f"Saving and indexing into '{target_subject}'..."):
+                for uf in uploaded_files:
+                    raw_bytes = uf.getvalue()
+                    fhash     = _file_hash(raw_bytes)
+                    if fhash in existing_hashes:
+                        statuses.append(("skip", f"{uf.name}: skipped (duplicate)"))
+                        continue
+
+                    dest_path = subj_dir / Path(uf.name).name
+                    if dest_path.exists():
+                        stem = dest_path.stem
+                        dest_path = subj_dir / f"{stem}_{fhash[:6]}.pdf"
+
+                    dest_path.write_bytes(raw_bytes)
+                    existing_hashes.add(fhash)
+
+                    chunks, _, page_count, from_cache = _index_pdf_bytes(
+                        dest_path.name, raw_bytes
+                    )
+                    cache_note = " (cached)" if from_cache else ""
+                    if not chunks:
+                        statuses.append(("warn", f"{dest_path.name}: {page_count} pages, 0 chunks (no text)"))
+                    else:
+                        statuses.append(("ok", f"{dest_path.name}: {page_count} pages, {len(chunks)} chunks{cache_note}"))
+
+            st.session_state.upload_statuses = statuses
+            st.session_state.uploader_key += 1
+            st.rerun()
+
+    for kind, msg in st.session_state.upload_statuses:
+        if kind == "skip":
+            st.info(msg)
+        elif kind == "warn":
+            st.warning(msg)
+        else:
+            st.caption(msg)
+
+    st.divider()
+    st.header("Search Settings")
+
+    subjects = _list_subjects()
+    selected_subjects = st.multiselect(
+        "Subjects to search",
+        options=subjects,
+        default=subjects,
+    )
+    include_data = st.checkbox(
+        "Also include data/ PDFs",
+        value=(len(subjects) == 0),
+    )
+
+    sig = _library_signature(tuple(selected_subjects))
+    with st.spinner("Building search index..."):
+        active_index = build_search_index(sig, tuple(selected_subjects), include_data)
+
+    if active_index is None:
+        st.warning("No readable chunks selected.")
+    else:
+        st.success(f"Ready: {len(active_index[0])} chunks")
+
+    st.divider()
+    with st.expander("Library View", expanded=False):
+        if not subjects:
+            st.caption("Library is empty.")
+        else:
+            for subj in subjects:
+                subj_dir = LIBRARY_DIR / subj
+                pdfs = sorted(subj_dir.glob("*.pdf"))
+                st.markdown(f"**{subj}** ({len(pdfs)})")
+                if not pdfs:
+                    st.caption("  (empty)")
+                for pdf_path in pdfs:
+                    st.caption(f"📄 {pdf_path.name}")
+                    other_subjects = [s for s in subjects if s != subj]
+                    c_move, c_del = st.columns([3, 1])
+                    with c_move:
+                        if other_subjects:
+                            dest_subj = st.selectbox(
+                                "Move to",
+                                options=other_subjects,
+                                key=f"move_sel_{subj}_{pdf_path.name}",
+                                label_visibility="collapsed",
+                            )
+                            if st.button("Move", key=f"move_btn_{subj}_{pdf_path.name}"):
+                                target_dir = LIBRARY_DIR / dest_subj
+                                target_dir.mkdir(parents=True, exist_ok=True)
+                                target_path = target_dir / pdf_path.name
+                                if target_path.exists():
+                                    fhash = _file_hash(pdf_path.read_bytes())
+                                    target_path = target_dir / f"{pdf_path.stem}_{fhash[:6]}.pdf"
+                                shutil.move(str(pdf_path), str(target_path))
+                                st.rerun()
+                    with c_del:
+                        if st.button("Delete", key=f"del_{subj}_{pdf_path.name}"):
+                            pdf_path.unlink()
+                            st.rerun()
+
+
+# ── Main Area: Tabs ───────────────────────────────────────────────────────────
+tab_ask, tab_explain, tab_quiz = st.tabs(["Ask", "Explain", "Quiz"])
+
+with tab_ask:
+    question = st.text_input(
+        "Ask a question about your notes:",
+        placeholder="e.g., What fields make up the 14-bit control word?",
+    )
+
+    if st.button("Ask", type="primary"):
+        if active_index is None:
+            st.warning("Select a subject with readable PDFs or enable 'Also include data/ PDFs'.")
+        elif not question.strip():
+            st.info("Please enter a question.")
+        else:
+            try:
+                with st.spinner("Searching notes and asking Gemini..."):
+                    answer_text, sources = read_pdfs.answer(
+                        question.strip(), index=active_index
+                    )
+
+                st.subheader("Answer")
+                st.write(answer_text)
+
+                with st.expander("Sources"):
+                    for rank, (filename, page, chunk_text) in enumerate(sources, start=1):
+                        st.markdown(f"**[{rank}] {filename} — Page {page}**")
+                        st.write(chunk_text)
+                        if rank < len(sources):
+                            st.divider()
+
+            except Exception as exc:
+                err_str = str(exc)
+                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                    st.warning(
+                        "The Gemini API rate limit or daily quota was reached (429). "
+                        "Please wait a moment or try again later."
+                    )
+                elif "503" in err_str or "UNAVAILABLE" in err_str:
+                    st.warning(
+                        "The Gemini model is temporarily unavailable (503). "
+                        "Please try again in a few seconds."
+                    )
+                else:
+                    st.error(f"Could not generate an answer: {exc}")
+
+with tab_explain:
+    st.info("Explain mode is coming soon.")
+
+with tab_quiz:
+    st.info("Quiz mode is coming soon.")

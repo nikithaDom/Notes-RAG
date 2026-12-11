@@ -21,7 +21,7 @@ def chunk_text(text, filename, page_num, chunk_size=CHUNK_SIZE, overlap=OVERLAP)
         start += chunk_size - overlap
     return chunks
 
-pdf_path = Path("data/Unit3 Part2 Basic Computer Organization.pdf")
+pdf_path = Path("archive/dlco/Unit3 Part2 Basic Computer Organization.pdf")
 r = PdfReader(pdf_path)
 for i, page in enumerate(r.pages, 1):
     txt = page.extract_text()

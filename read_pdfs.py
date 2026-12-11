@@ -87,18 +87,25 @@ def tokenize(text: str) -> list[str]:
     return [w for w in clean.split() if w and w not in STOP_WORDS]
 
 
+def get_embedder():
+    """Return the cached SentenceTransformer embedder, loading it once if needed."""
+    global _embedder
+    if _embedder is None:
+        print("Loading embedding model...")
+        _embedder = SentenceTransformer(EMBED_MODEL)
+        print(f"Model ready: {EMBED_MODEL}\n")
+    return _embedder
+
+
 # ── Core API: load_index, retrieve, answer ────────────────────────────────────
 def load_index(force_rebuild: bool = False):
     """
     Load the embedding model, chunks, embeddings (from disk cache if present),
     and BM25 index. Returns (all_chunks, chunk_embeddings, bm25).
     """
-    global _embedder, _all_chunks, _chunk_embeddings, _bm25
+    global _all_chunks, _chunk_embeddings, _bm25
 
-    if _embedder is None:
-        print("Loading embedding model...")
-        _embedder = SentenceTransformer(EMBED_MODEL)
-        print(f"Model ready: {EMBED_MODEL}\n")
+    embedder = get_embedder()
 
     tag         = f"{CHUNK_SIZE}_{OVERLAP}"
     chunks_path = CACHE_DIR / f"chunks_{tag}.json"
@@ -126,7 +133,7 @@ def load_index(force_rebuild: bool = False):
 
         print(f"Chunking done: {len(_all_chunks)} chunks.")
         print("Embedding all chunks (one-time setup)...")
-        _chunk_embeddings = _embedder.encode(
+        _chunk_embeddings = embedder.encode(
             [c["text"] for c in _all_chunks],
             show_progress_bar=True,
             convert_to_numpy=True,
@@ -143,27 +150,32 @@ def load_index(force_rebuild: bool = False):
     return _all_chunks, _chunk_embeddings, _bm25
 
 
-def retrieve(question: str, top_k: int = TOP_K, rrf_k: int = RRF_K):
+def retrieve(question: str, top_k: int = TOP_K, rrf_k: int = RRF_K, index=None):
     """
     Retrieve the top_k chunks for a question using hybrid search
     (embedding cosine similarity + BM25 combined via Reciprocal Rank Fusion).
     Returns a list of (chunk_dict, rrf_score) tuples.
     """
-    if _all_chunks is None or _chunk_embeddings is None or _bm25 is None:
-        load_index()
+    if index is not None:
+        chunks, embeddings, bm25 = index
+    else:
+        if _all_chunks is None or _chunk_embeddings is None or _bm25 is None:
+            load_index()
+        chunks, embeddings, bm25 = _all_chunks, _chunk_embeddings, _bm25
 
-    q_vec        = _embedder.encode(question, convert_to_numpy=True)
+    embedder     = get_embedder()
+    q_vec        = embedder.encode(question, convert_to_numpy=True)
     embed_scores = [
-        cosine_similarity(q_vec, _chunk_embeddings[i])
-        for i in range(len(_all_chunks))
+        cosine_similarity(q_vec, embeddings[i])
+        for i in range(len(chunks))
     ]
     embed_ranked = sorted(
-        range(len(_all_chunks)), key=lambda i: embed_scores[i], reverse=True
+        range(len(chunks)), key=lambda i: embed_scores[i], reverse=True
     )
 
-    bm25_scores = _bm25.get_scores(tokenize(question))
+    bm25_scores = bm25.get_scores(tokenize(question))
     bm25_ranked = sorted(
-        range(len(_all_chunks)), key=lambda i: bm25_scores[i], reverse=True
+        range(len(chunks)), key=lambda i: bm25_scores[i], reverse=True
     )
 
     rrf_scores = {}
@@ -173,7 +185,7 @@ def retrieve(question: str, top_k: int = TOP_K, rrf_k: int = RRF_K):
         rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (rrf_k + rank)
 
     ranked = sorted(rrf_scores.keys(), key=lambda i: rrf_scores[i], reverse=True)
-    return [(_all_chunks[i], rrf_scores[i]) for i in ranked[:top_k]]
+    return [(chunks[i], rrf_scores[i]) for i in ranked[:top_k]]
 
 
 def build_prompt(question: str, results) -> str:
@@ -214,15 +226,18 @@ def generate(prompt: str) -> str:
     return (response.text or "").strip()
 
 
-def answer(question: str, top_k: int = TOP_K):
+def answer(question: str, top_k: int = TOP_K, index=None):
     """
     Retrieve top-k chunks with hybrid search, generate an answer with Gemini,
-    and return (answer_text, sources) where sources is [(filename, page), ...].
+    and return (answer_text, sources) where sources is [(filename, page, text), ...].
     """
-    results     = retrieve(question, top_k=top_k)
+    results     = retrieve(question, top_k=top_k, index=index)
     prompt      = build_prompt(question, results)
     answer_text = generate(prompt)
-    sources     = [(chunk["filename"], chunk["page"]) for chunk, _ in results]
+    sources     = [
+        (chunk["filename"], chunk["page"], chunk["text"])
+        for chunk, _ in results
+    ]
     return answer_text, sources
 
 
@@ -251,7 +266,7 @@ def main():
         print(answer_text)
 
         print("\nSOURCES RETRIEVED:")
-        for rank, (filename, page) in enumerate(sources, start=1):
+        for rank, (filename, page, _) in enumerate(sources, start=1):
             print(f"  [{rank}] {filename}  |  Page {page}")
         print("-" * 70)
 

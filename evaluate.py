@@ -48,7 +48,7 @@ GEMINI_MODEL  = "gemini-3.5-flash-lite"    # switched: 3.6-flash hit daily quota
 TEST_FILE     = Path("scratch/test_set.txt")
 OUTPUT_FILE   = Path("scratch/eval_results.txt")
 RESULTS_JSON  = Path("scratch/results.json")   # incremental save — one entry per question
-DATA_DIR      = Path("data")
+DATA_DIR      = Path("archive/dlco")
 
 INTER_Q_DELAY = 14      # seconds between questions → stays under 5 req/min
 RETRY_BUFFER  = 2       # extra seconds added on top of the suggested retry delay
@@ -428,11 +428,11 @@ def save_results(path: Path, saved: dict) -> None:
 #   2. Run top-5 retrieval on every answerable question.
 #   3. Print hit rate in a side-by-side table.
 #
-# Cache files live in scratch/embed_cache/ and are named
+# Cache files live in scratch/eval_cache/ and are named
 #   chunks_<size>_<overlap>.json   — the chunk metadata (text, filename, page)
 #   embeddings_<size>_<overlap>.npy — the embedding matrix (float32, numpy)
 # ══════════════════════════════════════════════════════════════════════════════
-CACHE_DIR = Path("scratch/embed_cache")
+CACHE_DIR = Path("scratch/eval_cache")
 
 EXPERIMENT_SETTINGS = [
     # (chunk_size, overlap)   overlap ≈ 15% of chunk_size

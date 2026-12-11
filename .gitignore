@@ -3,6 +3,10 @@ venv/
 __pycache__/
 data
 scratch/embed_cache/
+scratch/eval_cache/
+library/
+archive/
+
 
 
 
