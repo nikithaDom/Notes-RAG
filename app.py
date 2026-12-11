@@ -558,9 +558,18 @@ def _load_quiz_state(quiz_id: str) -> bool:
             int(k): v for k, v in (data.get("user_answers") or {}).items()
         }
         st.session_state.quiz_graded = data.get("graded")
+        st.session_state.quiz_confirm_submit = False
+        _clear_quiz_input_keys()
         return True
     except Exception:
         return False
+
+
+def _clear_quiz_input_keys() -> None:
+    """Remove cached widget input keys so restored/retried answers display cleanly."""
+    for key in list(st.session_state.keys()):
+        if key.startswith("quiz_input_"):
+            del st.session_state[key]
 
 
 def _find_last_quiz_id() -> str | None:
@@ -923,6 +932,8 @@ with tab_quiz:
         st.session_state.quiz_user_answers = {}
     if "quiz_graded" not in st.session_state:
         st.session_state.quiz_graded = None
+    if "quiz_confirm_submit" not in st.session_state:
+        st.session_state.quiz_confirm_submit = False
 
     # Restore quiz from ?quiz=<id> query param on page reload
     if st.session_state.quiz_questions is None and "quiz" in st.query_params:
@@ -1029,6 +1040,8 @@ with tab_quiz:
                         st.session_state.quiz_idx = 0
                         st.session_state.quiz_user_answers = {}
                         st.session_state.quiz_graded = None
+                        st.session_state.quiz_confirm_submit = False
+                        _clear_quiz_input_keys()
                         st.query_params["quiz"] = st.session_state.quiz_id
                         _save_quiz_state()
                         st.rerun()
@@ -1036,111 +1049,175 @@ with tab_quiz:
                     _handle_api_error(exc)
 
     elif st.session_state.quiz_graded is None:
-        # ── Active quiz: one question at a time ───────────────────────────────
+        # ── Active quiz: one question at a time with Back/Next & progress row ─
         questions = st.session_state.quiz_questions
         idx = st.session_state.quiz_idx
         q = questions[idx]
 
-        st.progress((idx + 1) / len(questions))
+        # Progress row: ● answered, ○ unanswered (click any number to jump)
+        st.caption("Progress (● answered, ○ unanswered):")
+        nav_cols = st.columns(len(questions))
+        jump_target = None
+        for q_i, col in enumerate(nav_cols):
+            answered = bool(str(st.session_state.quiz_user_answers.get(q_i, "")).strip())
+            marker = "●" if answered else "○"
+            btn_type = "primary" if q_i == idx else "secondary"
+            with col:
+                if st.button(f"{marker} {q_i + 1}", key=f"quiz_jump_{q_i}", type=btn_type):
+                    jump_target = q_i
+
         st.caption(f"Question {idx + 1} of {len(questions)}")
         st.subheader(q["question"])
 
+        prev_ans = str(st.session_state.quiz_user_answers.get(idx, ""))
         if q["type"] == "multiple_choice":
+            mc_index = q["options"].index(prev_ans) if prev_ans in q["options"] else None
             user_ans = st.radio(
                 "Choose an answer:",
                 options=q["options"],
+                index=mc_index,
                 key=f"quiz_input_{idx}",
             )
         else:
             user_ans = st.text_area(
                 "Your answer:",
+                value=prev_ans,
                 placeholder="Type your answer here...",
                 key=f"quiz_input_{idx}",
             )
 
-        is_last = idx == len(questions) - 1
-        btn_label = "Finish quiz" if is_last else "Next"
-
-        if st.button(btn_label, type="primary", key=f"quiz_next_{idx}"):
+        # Save jump if a progress-row button was clicked
+        if jump_target is not None:
             st.session_state.quiz_user_answers[idx] = user_ans or ""
+            st.session_state.quiz_idx = jump_target
+            st.session_state.quiz_confirm_submit = False
+            _save_quiz_state()
+            st.rerun()
+
+        is_last = idx == len(questions) - 1
+        col_back, col_next = st.columns(2)
+        with col_back:
+            back_clicked = st.button("Back", disabled=(idx == 0), key=f"quiz_back_{idx}")
+        with col_next:
+            next_label = "Submit quiz" if is_last else "Next"
+            next_clicked = st.button(next_label, type="primary", key=f"quiz_next_{idx}")
+
+        if back_clicked:
+            st.session_state.quiz_user_answers[idx] = user_ans or ""
+            st.session_state.quiz_idx = max(0, idx - 1)
+            st.session_state.quiz_confirm_submit = False
+            _save_quiz_state()
+            st.rerun()
+
+        def _run_grading():
+            short_indices = [
+                i for i, item in enumerate(questions)
+                if item["type"] == "short_answer"
+            ]
+            short_grades = {}
+            if short_indices:
+                short_payload = [
+                    {
+                        "question":     questions[i]["question"],
+                        "key_points":   questions[i].get("key_points", []),
+                        "model_answer": questions[i]["model_answer"],
+                        "filename":     questions[i]["filename"],
+                        "page":         questions[i]["page"],
+                        "user_answer":  st.session_state.quiz_user_answers.get(i, ""),
+                    }
+                    for i in short_indices
+                ]
+                try:
+                    with st.spinner("Grading your short answers..."):
+                        graded_list = grade_short_answers(
+                            short_payload, st.session_state.quiz_source_chunks
+                        )
+                    for i, g in zip(short_indices, graded_list):
+                        short_grades[i] = g
+                except Exception as exc:
+                    _handle_api_error(exc)
+                    st.stop()
+
+            graded_all = []
+            for i, item in enumerate(questions):
+                u_ans = st.session_state.quiz_user_answers.get(i, "").strip()
+                if item["type"] == "multiple_choice":
+                    is_ok = u_ans.lower() == item["correct_answer"].strip().lower()
+                    verdict = "correct" if is_ok else "incorrect"
+                    graded_all.append({
+                        "question":       item["question"],
+                        "type":           item["type"],
+                        "user_answer":    u_ans or "(blank)",
+                        "expected":       item["correct_answer"],
+                        "verdict":        verdict,
+                        "points":         VERDICT_POINTS[verdict],
+                        "covered":        [],
+                        "missed":         [],
+                        "explanation":    item["explanation"],
+                        "feedback":       "",
+                        "filename":       item["filename"],
+                        "page":           item["page"],
+                    })
+                else:
+                    g = short_grades.get(
+                        i,
+                        {"verdict": "incorrect", "points": 0.0, "covered": [], "missed": [], "feedback": ""},
+                    )
+                    graded_all.append({
+                        "question":       item["question"],
+                        "type":           item["type"],
+                        "user_answer":    u_ans or "(blank)",
+                        "expected":       item["model_answer"],
+                        "verdict":        g["verdict"],
+                        "points":         g["points"],
+                        "covered":        g["covered"],
+                        "missed":         g["missed"],
+                        "explanation":    item["explanation"],
+                        "feedback":       g["feedback"],
+                        "filename":       item["filename"],
+                        "page":           item["page"],
+                    })
+
+            st.session_state.quiz_graded = graded_all
+            st.session_state.quiz_confirm_submit = False
+            _save_quiz_state()
+            st.rerun()
+
+        if next_clicked:
+            st.session_state.quiz_user_answers[idx] = user_ans or ""
+            _save_quiz_state()
 
             if not is_last:
                 st.session_state.quiz_idx += 1
+                st.session_state.quiz_confirm_submit = False
                 _save_quiz_state()
                 st.rerun()
             else:
-                # Grade MC in code; grade all short answers in one API call
-                short_indices = [
-                    i for i, item in enumerate(questions)
-                    if item["type"] == "short_answer"
+                unanswered = [
+                    i + 1 for i in range(len(questions))
+                    if not str(st.session_state.quiz_user_answers.get(i, "")).strip()
                 ]
-                short_grades = {}
-                if short_indices:
-                    short_payload = [
-                        {
-                            "question":     questions[i]["question"],
-                            "key_points":   questions[i].get("key_points", []),
-                            "model_answer": questions[i]["model_answer"],
-                            "filename":     questions[i]["filename"],
-                            "page":         questions[i]["page"],
-                            "user_answer":  st.session_state.quiz_user_answers.get(i, ""),
-                        }
-                        for i in short_indices
-                    ]
-                    try:
-                        with st.spinner("Grading your short answers..."):
-                            graded_list = grade_short_answers(
-                                short_payload, st.session_state.quiz_source_chunks
-                            )
-                        for i, g in zip(short_indices, graded_list):
-                            short_grades[i] = g
-                    except Exception as exc:
-                        _handle_api_error(exc)
-                        st.stop()
+                if unanswered:
+                    st.session_state.quiz_confirm_submit = True
+                else:
+                    _run_grading()
 
-                graded_all = []
-                for i, item in enumerate(questions):
-                    u_ans = st.session_state.quiz_user_answers.get(i, "").strip()
-                    if item["type"] == "multiple_choice":
-                        is_ok = u_ans.lower() == item["correct_answer"].strip().lower()
-                        verdict = "correct" if is_ok else "incorrect"
-                        graded_all.append({
-                            "question":       item["question"],
-                            "type":           item["type"],
-                            "user_answer":    u_ans or "(blank)",
-                            "expected":       item["correct_answer"],
-                            "verdict":        verdict,
-                            "points":         VERDICT_POINTS[verdict],
-                            "covered":        [],
-                            "missed":         [],
-                            "explanation":    item["explanation"],
-                            "feedback":       "",
-                            "filename":       item["filename"],
-                            "page":           item["page"],
-                        })
-                    else:
-                        g = short_grades.get(
-                            i,
-                            {"verdict": "incorrect", "points": 0.0, "covered": [], "missed": [], "feedback": ""},
-                        )
-                        graded_all.append({
-                            "question":       item["question"],
-                            "type":           item["type"],
-                            "user_answer":    u_ans or "(blank)",
-                            "expected":       item["model_answer"],
-                            "verdict":        g["verdict"],
-                            "points":         g["points"],
-                            "covered":        g["covered"],
-                            "missed":         g["missed"],
-                            "explanation":    item["explanation"],
-                            "feedback":       g["feedback"],
-                            "filename":       item["filename"],
-                            "page":           item["page"],
-                        })
-
-                st.session_state.quiz_graded = graded_all
-                _save_quiz_state()
-                st.rerun()
+        if st.session_state.quiz_confirm_submit:
+            unanswered = [
+                i + 1 for i in range(len(questions))
+                if not str(st.session_state.quiz_user_answers.get(i, "")).strip()
+            ]
+            if unanswered:
+                missing_str = ", ".join(f"Q{n}" for n in unanswered)
+                st.warning(
+                    f"Unanswered question(s): {missing_str}. "
+                    "Use Back or the progress row to answer them, or submit anyway."
+                )
+                if st.button("Submit anyway", type="primary", key="quiz_submit_anyway"):
+                    st.session_state.quiz_user_answers[idx] = user_ans or ""
+                    _run_grading()
+            else:
+                st.session_state.quiz_confirm_submit = False
 
     else:
         # ── Results screen ────────────────────────────────────────────────────
@@ -1180,6 +1257,8 @@ with tab_quiz:
                 st.session_state.quiz_idx = 0
                 st.session_state.quiz_user_answers = {}
                 st.session_state.quiz_graded = None
+                st.session_state.quiz_confirm_submit = False
+                _clear_quiz_input_keys()
                 _save_quiz_state()
                 st.rerun()
         with col_new:
@@ -1190,5 +1269,7 @@ with tab_quiz:
                 st.session_state.quiz_idx = 0
                 st.session_state.quiz_user_answers = {}
                 st.session_state.quiz_graded = None
+                st.session_state.quiz_confirm_submit = False
+                _clear_quiz_input_keys()
                 st.query_params.pop("quiz", None)
                 st.rerun()
