@@ -150,6 +150,81 @@ def build_search_index(
     return (all_chunks, combined_embeddings, bm25)
 
 
+EXPLAIN_STYLES = [
+    "Like I'm 5",
+    "Gossip",
+    "Exam-ready",
+    "Analogy-heavy",
+    "Step by step",
+]
+EXPLAIN_TOP_K = 9
+
+
+def build_explain_prompt(
+    topic: str,
+    style: str,
+    results,
+    allow_outside: bool,
+) -> str:
+    """Build an explanation prompt grounded in retrieved chunks."""
+    context_block = ""
+    for rank, (chunk, _) in enumerate(results, start=1):
+        context_block += (
+            f"[Source {rank}] File: {chunk['filename']} | Page: {chunk['page']}\n"
+            f"{chunk['text']}\n\n"
+        )
+
+    if allow_outside:
+        grounding_rules = (
+            "- Start with what the provided notes support and cite (File: <filename>, Page: <page>).\n"
+            "- If the notes only partly cover the topic, state what is missing from the notes.\n"
+            "- You may add outside knowledge to fill gaps, and you MUST label every outside part clearly with `[Outside knowledge]:`."
+        )
+    else:
+        grounding_rules = (
+            "- Use ONLY the context below. Do not use any outside knowledge.\n"
+            "- Cite each source as (File: <filename>, Page: <page>).\n"
+            "- If the notes only partly cover the topic, explain what they support and clearly say what is missing.\n"
+            '- Say "I don\'t know based on these notes." only if the context has nothing relevant.'
+        )
+
+    return f"""You are a study assistant. Explain the topic below in this style: {style}.
+{grounding_rules}
+
+CONTEXT:
+{context_block}
+TOPIC: {topic}
+
+EXPLANATION:"""
+
+
+def _show_sources(sources):
+    """Render an expandable Sources section from (filename, page, text) tuples."""
+    with st.expander("Sources"):
+        for rank, (filename, page, chunk_text) in enumerate(sources, start=1):
+            st.markdown(f"**[{rank}] {filename} — Page {page}**")
+            st.write(chunk_text)
+            if rank < len(sources):
+                st.divider()
+
+
+def _handle_api_error(exc: Exception):
+    """Show a friendly UI message for 429, 503, or unexpected API errors."""
+    err_str = str(exc)
+    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+        st.warning(
+            "The Gemini API rate limit or daily quota was reached (429). "
+            "Please wait a moment or try again later."
+        )
+    elif "503" in err_str or "UNAVAILABLE" in err_str:
+        st.warning(
+            "The Gemini model is temporarily unavailable (503). "
+            "Please try again in a few seconds."
+        )
+    else:
+        st.error(f"Could not generate a response: {exc}")
+
+
 # ── Sidebar: Upload, Subject Selection, Settings & Library View ───────────────
 with st.sidebar:
     st.header("Upload PDFs")
@@ -319,31 +394,82 @@ with tab_ask:
 
                     st.subheader("Answer")
                     st.write(answer_text)
-
-                    with st.expander("Sources"):
-                        for rank, (filename, page, chunk_text) in enumerate(sources, start=1):
-                            st.markdown(f"**[{rank}] {filename} — Page {page}**")
-                            st.write(chunk_text)
-                            if rank < len(sources):
-                                st.divider()
+                    _show_sources(sources)
 
                 except Exception as exc:
-                    err_str = str(exc)
-                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                        st.warning(
-                            "The Gemini API rate limit or daily quota was reached (429). "
-                            "Please wait a moment or try again later."
-                        )
-                    elif "503" in err_str or "UNAVAILABLE" in err_str:
-                        st.warning(
-                            "The Gemini model is temporarily unavailable (503). "
-                            "Please try again in a few seconds."
-                        )
-                    else:
-                        st.error(f"Could not generate an answer: {exc}")
+                    _handle_api_error(exc)
 
 with tab_explain:
-    st.info("Explain mode is coming soon.")
+    if not has_any_files:
+        st.info("Upload files to get started")
+    else:
+        explain_subjects = st.multiselect(
+            "Subjects",
+            options=subjects,
+            default=selected_subjects if selected_subjects else subjects,
+            key="explain_subjects",
+        )
+        topic = st.text_input(
+            "Topic",
+            placeholder="e.g., Interrupt cycle, Direct cache mapping, RISC vs CISC",
+            key="explain_topic",
+        )
+        col_style, col_custom = st.columns(2)
+        with col_style:
+            dropdown_style = st.selectbox(
+                "Style",
+                options=EXPLAIN_STYLES,
+                key="explain_style",
+            )
+        with col_custom:
+            custom_style = st.text_input(
+                "Custom style (overrides dropdown if filled)",
+                placeholder="e.g., Bullet summary, Teacher to beginner",
+                key="explain_custom_style",
+            )
+
+        allow_outside = st.checkbox(
+            "Allow outside knowledge",
+            value=False,
+            key="explain_outside",
+        )
+
+        chosen_style = custom_style.strip() if custom_style.strip() else dropdown_style
+
+        if st.button("Explain", type="primary", key="explain_btn"):
+            explain_sig = _library_signature(tuple(explain_subjects))
+            explain_index = build_search_index(explain_sig, tuple(explain_subjects))
+
+            if explain_index is None:
+                st.warning(
+                    "The selected subjects have no readable chunks. "
+                    "Select another subject or upload a text-based PDF."
+                )
+            elif not topic.strip():
+                st.info("Please enter a topic to explain.")
+            else:
+                try:
+                    with st.spinner(f"Explaining '{topic.strip()}' ({chosen_style})..."):
+                        results = read_pdfs.retrieve(
+                            topic.strip(),
+                            top_k=EXPLAIN_TOP_K,
+                            index=explain_index,
+                        )
+                        prompt = build_explain_prompt(
+                            topic.strip(), chosen_style, results, allow_outside
+                        )
+                        explanation = read_pdfs.generate(prompt)
+                        sources = [
+                            (c["filename"], c["page"], c["text"])
+                            for c, _ in results
+                        ]
+
+                    st.subheader("Explanation")
+                    st.write(explanation)
+                    _show_sources(sources)
+
+                except Exception as exc:
+                    _handle_api_error(exc)
 
 with tab_quiz:
     st.info("Quiz mode is coming soon.")
