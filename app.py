@@ -106,12 +106,6 @@ def _index_pdf_bytes(filename: str, raw_bytes: bytes):
     return chunks, embeddings, page_count, False
 
 
-@st.cache_resource(max_entries=3)
-def get_preloaded_index():
-    """Load and cache the pre-loaded data/ PDF index."""
-    return read_pdfs.load_index()
-
-
 def _library_signature(subjects: tuple[str, ...]) -> str:
     """Build a signature of current files in the selected subjects."""
     hasher = hashlib.sha256()
@@ -129,9 +123,8 @@ def _library_signature(subjects: tuple[str, ...]) -> str:
 def build_search_index(
     signature: str,
     selected_subjects: tuple[str, ...],
-    include_data: bool,
 ):
-    """Build and cache (chunks, embeddings, bm25) for selected subjects + optional data/."""
+    """Build and cache (chunks, embeddings, bm25) for selected subjects."""
     all_chunks = []
     emb_parts  = []
 
@@ -146,12 +139,6 @@ def build_search_index(
             if chunks:
                 all_chunks.extend(chunks)
                 emb_parts.append(embeddings)
-
-    if include_data:
-        pre_chunks, pre_embeddings, _ = get_preloaded_index()
-        if pre_chunks:
-            all_chunks.extend(pre_chunks)
-            emb_parts.append(pre_embeddings)
 
     if not all_chunks:
         return None
@@ -244,24 +231,26 @@ with st.sidebar:
     st.header("Search Settings")
 
     subjects = _list_subjects()
+    has_any_files = any(any((LIBRARY_DIR / s).glob("*.pdf")) for s in subjects)
+
     selected_subjects = st.multiselect(
         "Subjects to search",
         options=subjects,
         default=subjects,
     )
-    include_data = st.checkbox(
-        "Also include data/ PDFs",
-        value=(len(subjects) == 0),
-    )
 
-    sig = _library_signature(tuple(selected_subjects))
-    with st.spinner("Building search index..."):
-        active_index = build_search_index(sig, tuple(selected_subjects), include_data)
-
-    if active_index is None:
-        st.warning("No readable chunks selected.")
+    if not has_any_files:
+        active_index = None
+        st.info("Upload files to get started")
     else:
-        st.success(f"Ready: {len(active_index[0])} chunks")
+        sig = _library_signature(tuple(selected_subjects))
+        with st.spinner("Building search index..."):
+            active_index = build_search_index(sig, tuple(selected_subjects))
+
+        if active_index is None:
+            st.warning("The selected subjects have no readable chunks.")
+        else:
+            st.success(f"Ready: {len(active_index[0])} chunks")
 
     st.divider()
     with st.expander("Library View", expanded=False):
@@ -305,47 +294,53 @@ with st.sidebar:
 tab_ask, tab_explain, tab_quiz = st.tabs(["Ask", "Explain", "Quiz"])
 
 with tab_ask:
-    question = st.text_input(
-        "Ask a question about your notes:",
-        placeholder="e.g., What fields make up the 14-bit control word?",
-    )
+    if not has_any_files:
+        st.info("Upload files to get started")
+    else:
+        question = st.text_input(
+            "Ask a question about your notes:",
+            placeholder="e.g., What fields make up the 14-bit control word?",
+        )
 
-    if st.button("Ask", type="primary"):
-        if active_index is None:
-            st.warning("Select a subject with readable PDFs or enable 'Also include data/ PDFs'.")
-        elif not question.strip():
-            st.info("Please enter a question.")
-        else:
-            try:
-                with st.spinner("Searching notes and asking Gemini..."):
-                    answer_text, sources = read_pdfs.answer(
-                        question.strip(), index=active_index
-                    )
+        if st.button("Ask", type="primary"):
+            if active_index is None:
+                st.warning(
+                    "The selected subjects have no readable chunks. "
+                    "Select another subject or upload a text-based PDF."
+                )
+            elif not question.strip():
+                st.info("Please enter a question.")
+            else:
+                try:
+                    with st.spinner("Searching notes and asking Gemini..."):
+                        answer_text, sources = read_pdfs.answer(
+                            question.strip(), index=active_index
+                        )
 
-                st.subheader("Answer")
-                st.write(answer_text)
+                    st.subheader("Answer")
+                    st.write(answer_text)
 
-                with st.expander("Sources"):
-                    for rank, (filename, page, chunk_text) in enumerate(sources, start=1):
-                        st.markdown(f"**[{rank}] {filename} — Page {page}**")
-                        st.write(chunk_text)
-                        if rank < len(sources):
-                            st.divider()
+                    with st.expander("Sources"):
+                        for rank, (filename, page, chunk_text) in enumerate(sources, start=1):
+                            st.markdown(f"**[{rank}] {filename} — Page {page}**")
+                            st.write(chunk_text)
+                            if rank < len(sources):
+                                st.divider()
 
-            except Exception as exc:
-                err_str = str(exc)
-                if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                    st.warning(
-                        "The Gemini API rate limit or daily quota was reached (429). "
-                        "Please wait a moment or try again later."
-                    )
-                elif "503" in err_str or "UNAVAILABLE" in err_str:
-                    st.warning(
-                        "The Gemini model is temporarily unavailable (503). "
-                        "Please try again in a few seconds."
-                    )
-                else:
-                    st.error(f"Could not generate an answer: {exc}")
+                except Exception as exc:
+                    err_str = str(exc)
+                    if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                        st.warning(
+                            "The Gemini API rate limit or daily quota was reached (429). "
+                            "Please wait a moment or try again later."
+                        )
+                    elif "503" in err_str or "UNAVAILABLE" in err_str:
+                        st.warning(
+                            "The Gemini model is temporarily unavailable (503). "
+                            "Please try again in a few seconds."
+                        )
+                    else:
+                        st.error(f"Could not generate an answer: {exc}")
 
 with tab_explain:
     st.info("Explain mode is coming soon.")
