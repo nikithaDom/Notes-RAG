@@ -1345,7 +1345,7 @@ with tab_builder:
                 st.progress(1.0)
                 st.caption("Max milestone reached (100+ blocks)!")
 
-            st.text(block_builder.render_castle_grid(blocks))
+            st.markdown(block_builder.render_castle_svg(blocks), unsafe_allow_html=True)
 
         with col_game:
             unseen_count = block_builder.count_unseen(bank)
