@@ -15,6 +15,7 @@ Run:
 
 import io
 import re
+import time
 import uuid
 import random
 import shutil
@@ -29,6 +30,7 @@ from pypdf import PdfReader
 # pyrefly: ignore[missing-import]
 from rank_bm25 import BM25Okapi
 import read_pdfs
+import block_builder
 
 
 LIBRARY_DIR    = Path("library")
@@ -725,7 +727,9 @@ with st.sidebar:
 
 
 # ── Main Area: Tabs ───────────────────────────────────────────────────────────
-tab_ask, tab_explain, tab_quiz = st.tabs(["Ask", "Explain", "Quiz"])
+tab_ask, tab_explain, tab_quiz, tab_builder = st.tabs(
+    ["Ask", "Explain", "Quiz", "Block Builder"]
+)
 
 with tab_ask:
     if not has_any_files:
@@ -1273,3 +1277,224 @@ with tab_quiz:
                 _clear_quiz_input_keys()
                 st.query_params.pop("quiz", None)
                 st.rerun()
+
+
+with tab_builder:
+    if "bb_active" not in st.session_state:
+        st.session_state.bb_active = False
+    if "bb_subject_active" not in st.session_state:
+        st.session_state.bb_subject_active = None
+    if "bb_round_qs" not in st.session_state:
+        st.session_state.bb_round_qs = []
+    if "bb_round_idx" not in st.session_state:
+        st.session_state.bb_round_idx = 0
+    if "bb_end_time" not in st.session_state:
+        st.session_state.bb_end_time = 0.0
+    if "bb_timed_out" not in st.session_state:
+        st.session_state.bb_timed_out = False
+    if "bb_round_results" not in st.session_state:
+        st.session_state.bb_round_results = []
+
+    subjects_with_files = [
+        s for s in subjects if any((LIBRARY_DIR / s).glob("*.pdf"))
+    ]
+
+    if not subjects_with_files:
+        st.info("Upload files to get started")
+    else:
+        bb_subject = st.selectbox(
+            "Subject",
+            options=subjects_with_files,
+            key="bb_subject_select",
+        )
+
+        # Reset active round if user switches subjects
+        if (
+            st.session_state.bb_subject_active is not None
+            and st.session_state.bb_subject_active != bb_subject
+        ):
+            st.session_state.bb_active = False
+            st.session_state.bb_round_qs = []
+            st.session_state.bb_round_results = []
+            st.session_state.bb_timed_out = False
+
+        valid_files = {p.name for p in (LIBRARY_DIR / bb_subject).glob("*.pdf")}
+        bank = block_builder.load_bank(bb_subject)
+        bank, removed_stale = block_builder.prune_stale_questions(bank, valid_files)
+        if removed_stale > 0:
+            block_builder.save_bank(bb_subject, bank)
+            st.info(f"Removed {removed_stale} stale question(s) from deleted or moved PDFs.")
+
+        blocks = block_builder.load_castle(bb_subject)
+        stage_name, next_ms = block_builder.compute_stage(blocks)
+
+        col_castle, col_game = st.columns([1, 1])
+
+        with col_castle:
+            st.subheader(f"Castle: {stage_name}")
+            st.metric("Total Blocks", blocks)
+            if next_ms is not None:
+                prev_ms = 0
+                for thresh, _ in reversed(block_builder.MILESTONES):
+                    if blocks >= thresh:
+                        prev_ms = thresh
+                span = max(1, next_ms - prev_ms)
+                st.progress(min(1.0, (blocks - prev_ms) / span))
+                st.caption(f"Next milestone at {next_ms} blocks ({next_ms - blocks} to go)")
+            else:
+                st.progress(1.0)
+                st.caption("Max milestone reached (100+ blocks)!")
+
+            st.text(block_builder.render_castle_grid(blocks))
+
+        with col_game:
+            unseen_count = block_builder.count_unseen(bank)
+            wrong_count = len(bank.get("wrong_ids", []))
+            total_bank = len(bank.get("questions", []))
+            st.caption(
+                f"Bank: {total_bank} total | {unseen_count} unseen | {wrong_count} to review"
+            )
+
+            if not st.session_state.bb_active and not st.session_state.bb_round_results:
+                # ── Bank fill/refill + Round setup ────────────────────────────
+                if st.button(
+                    "Build / Refill bank (10 MCQs)",
+                    disabled=st.session_state.bb_active,
+                    key="bb_fill_btn",
+                ):
+                    bb_sig = _library_signature((bb_subject,))
+                    bb_index = build_search_index(bb_sig, (bb_subject,))
+                    if bb_index is None:
+                        st.warning("This subject has no readable chunks.")
+                    else:
+                        try:
+                            with st.spinner("Generating 10 multiple-choice questions for the bank..."):
+                                sampled = _sample_subject_chunks(bb_index[0], max_chunks=15)
+                                existing_qs = [q["question"] for q in bank["questions"]][-25:]
+                                prompt = build_quiz_prompt(
+                                    num_questions=10,
+                                    question_type="Multiple choice",
+                                    chunks=sampled,
+                                    topic="",
+                                    previous_questions=existing_qs,
+                                )
+                                raw_json = read_pdfs.generate(prompt, temperature=QUIZ_TEMPERATURE)
+                                parsed = parse_quiz_json(raw_json)
+
+                            if parsed is None:
+                                st.warning("Could not parse bank JSON. Please try again.")
+                            else:
+                                mc_only = [q for q in parsed if q["type"] == "multiple_choice"]
+                                block_builder.assign_question_ids(mc_only)
+                                block_builder.shuffle_question_options(mc_only)
+                                bank["questions"].extend(mc_only)
+                                block_builder.save_bank(bb_subject, bank)
+                                st.success(f"Added {len(mc_only)} questions to '{bb_subject}' bank.")
+                                st.rerun()
+                        except Exception as exc:
+                            _handle_api_error(exc)
+
+                sec_per_q = st.slider(
+                    "Seconds per question",
+                    min_value=10,
+                    max_value=60,
+                    value=20,
+                    step=5,
+                    key="bb_sec_per_q",
+                )
+
+                available_for_round = min(wrong_count, 2) + unseen_count
+                if available_for_round == 0:
+                    st.info("No unseen or review questions left. Click 'Build / Refill bank (10 MCQs)'.")
+                else:
+                    if st.button("Start round (5 questions)", type="primary", key="bb_start_btn"):
+                        round_qs = block_builder.pick_round(bank, round_size=5, max_wrong=2)
+                        st.session_state.bb_active = True
+                        st.session_state.bb_subject_active = bb_subject
+                        st.session_state.bb_round_qs = round_qs
+                        st.session_state.bb_round_idx = 0
+                        st.session_state.bb_end_time = time.time() + len(round_qs) * sec_per_q
+                        st.session_state.bb_timed_out = False
+                        st.session_state.bb_round_results = []
+                        st.rerun()
+
+            elif st.session_state.bb_active:
+                # ── Active timed round ────────────────────────────────────────
+                @st.fragment(run_every=1)
+                def _bb_countdown():
+                    rem = max(0, int(st.session_state.bb_end_time - time.time()))
+                    st.metric("Time Remaining", f"{rem}s")
+                    if rem <= 0 and st.session_state.bb_active:
+                        st.session_state.bb_active = False
+                        st.session_state.bb_timed_out = True
+                        st.rerun(scope="app")
+
+                _bb_countdown()
+
+                round_qs = st.session_state.bb_round_qs
+                r_idx = st.session_state.bb_round_idx
+                q = round_qs[r_idx]
+
+                st.caption(f"Question {r_idx + 1} of {len(round_qs)}")
+                st.markdown(f"**{q['question']}**")
+                choice = st.radio(
+                    "Choose an answer:",
+                    options=q["options"],
+                    index=None,
+                    key=f"bb_choice_{r_idx}_{q['id']}",
+                )
+
+                if st.button("Submit answer", type="primary", key=f"bb_submit_{r_idx}"):
+                    if time.time() > st.session_state.bb_end_time:
+                        st.session_state.bb_active = False
+                        st.session_state.bb_timed_out = True
+                        st.rerun()
+                    elif choice is None:
+                        st.warning("Pick an option before submitting.")
+                    else:
+                        bank, new_blocks, is_ok = block_builder.apply_answer(
+                            bank, blocks, q, choice
+                        )
+                        block_builder.save_bank(bb_subject, bank)
+                        block_builder.save_castle(bb_subject, new_blocks)
+
+                        st.session_state.bb_round_results.append({
+                            "question":    q["question"],
+                            "user_answer": choice,
+                            "correct_answer": q["correct_answer"],
+                            "is_correct":  is_ok,
+                            "explanation": q.get("explanation", ""),
+                            "filename":    q.get("filename", ""),
+                            "page":        q.get("page", ""),
+                        })
+
+                        if r_idx + 1 < len(round_qs):
+                            st.session_state.bb_round_idx += 1
+                        else:
+                            st.session_state.bb_active = False
+                        st.rerun()
+
+            else:
+                # ── Round finished / timed out ────────────────────────────────
+                if st.session_state.bb_timed_out:
+                    st.warning("Time is up! Round ended.")
+                else:
+                    st.success("Round complete!")
+
+                r_results = st.session_state.bb_round_results
+                earned = sum(1 for r in r_results if r["is_correct"])
+                st.write(f"Blocks earned this round: **+{earned}** (out of {len(r_results)} answered)")
+
+                for i, r in enumerate(r_results, start=1):
+                    icon = "✅ +1 block" if r["is_correct"] else "❌ 0 blocks (saved for review)"
+                    st.markdown(f"**{i}. {r['question']}** — {icon}")
+                    st.caption(
+                        f"Your answer: {r['user_answer']} | Correct: {r['correct_answer']} "
+                        f"({r['filename']} p.{r['page']})"
+                    )
+
+                if st.button("Play another round", type="primary", key="bb_again_btn"):
+                    st.session_state.bb_round_results = []
+                    st.session_state.bb_round_qs = []
+                    st.session_state.bb_timed_out = False
+                    st.rerun()
