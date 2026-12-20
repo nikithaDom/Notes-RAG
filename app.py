@@ -31,6 +31,13 @@ from pypdf import PdfReader
 from rank_bm25 import BM25Okapi
 import read_pdfs
 import block_builder
+import castle_voxel
+
+
+@st.cache_data(max_entries=101)
+def get_castle_png(blocks: int) -> bytes:
+    """Cache the rendered isometric pixel-art castle PNG per block count."""
+    return castle_voxel.render_castle_image(min(max(0, int(blocks)), 100))
 
 
 LIBRARY_DIR    = Path("library")
@@ -1345,7 +1352,7 @@ with tab_builder:
                 st.progress(1.0)
                 st.caption("Max milestone reached (100+ blocks)!")
 
-            st.markdown(block_builder.render_castle_svg(blocks), unsafe_allow_html=True)
+            st.image(get_castle_png(blocks), use_container_width=True)
 
         with col_game:
             unseen_count = block_builder.count_unseen(bank)
