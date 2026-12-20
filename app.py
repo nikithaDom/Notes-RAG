@@ -17,6 +17,7 @@ import io
 import re
 import time
 import uuid
+import base64
 import random
 import shutil
 import hashlib
@@ -32,12 +33,19 @@ from rank_bm25 import BM25Okapi
 import read_pdfs
 import block_builder
 import castle_voxel
+import castle_painted
 
 
 @st.cache_data(max_entries=101)
 def get_castle_png(blocks: int) -> bytes:
     """Cache the rendered isometric pixel-art castle PNG per block count."""
     return castle_voxel.render_castle_image(min(max(0, int(blocks)), 100))
+
+
+@st.cache_data(max_entries=101)
+def get_painted_castle_png(blocks: int) -> bytes | None:
+    """Cache the composed painted castle PNG per block count."""
+    return castle_painted.render_painted_castle(max(0, int(blocks)))
 
 
 LIBRARY_DIR    = Path("library")
@@ -1301,6 +1309,8 @@ with tab_builder:
         st.session_state.bb_timed_out = False
     if "bb_round_results" not in st.session_state:
         st.session_state.bb_round_results = []
+    if "bb_prev_blocks" not in st.session_state:
+        st.session_state.bb_prev_blocks = {}
 
     subjects_with_files = [
         s for s in subjects if any((LIBRARY_DIR / s).glob("*.pdf"))
@@ -1338,6 +1348,7 @@ with tab_builder:
         col_castle, col_game = st.columns([1, 1])
 
         with col_castle:
+            workshop_view = st.toggle("Workshop view", value=False, key="bb_workshop_view")
             st.subheader(f"Castle: {stage_name}")
             st.metric("Total Blocks", blocks)
             if next_ms is not None:
@@ -1347,12 +1358,52 @@ with tab_builder:
                         prev_ms = thresh
                 span = max(1, next_ms - prev_ms)
                 st.progress(min(1.0, (blocks - prev_ms) / span))
+                next_stage_name, _ = block_builder.compute_stage(next_ms)
                 st.caption(f"Next milestone at {next_ms} blocks ({next_ms - blocks} to go)")
+                st.markdown(
+                    f'<span style="opacity: 0.45; font-size: 0.9rem;">'
+                    f'Next stage teaser: {next_stage_name}</span>',
+                    unsafe_allow_html=True,
+                )
             else:
                 st.progress(1.0)
                 st.caption("Max milestone reached (100+ blocks)!")
 
-            st.image(get_castle_png(blocks), use_container_width=True)
+            if workshop_view:
+                st.image(get_castle_png(blocks), use_container_width=True)
+            else:
+                painted_png = get_painted_castle_png(blocks)
+                if painted_png is None:
+                    st.info(
+                        "Painted castle images not found in assets/castle/. "
+                        "Showing Workshop view instead."
+                    )
+                    st.image(get_castle_png(blocks), use_container_width=True)
+                else:
+                    prev_blocks = st.session_state.bb_prev_blocks.get(bb_subject, blocks)
+                    if blocks > prev_blocks:
+                        prev_png = get_painted_castle_png(prev_blocks)
+                        if prev_png is not None:
+                            b64_prev = base64.b64encode(prev_png).decode("ascii")
+                            b64_new = base64.b64encode(painted_png).decode("ascii")
+                            st.markdown(
+                                "<style>\n"
+                                "@keyframes castleCrossfade { 0% { opacity: 0; } 100% { opacity: 1; } }\n"
+                                ".castle-xfade { position: relative; width: 100%; overflow: hidden; border-radius: 8px; }\n"
+                                ".castle-xfade img { width: 100%; display: block; image-rendering: pixelated; }\n"
+                                ".castle-xfade img.xfade-top { position: absolute; top: 0; left: 0; animation: castleCrossfade 0.5s ease-out forwards; }\n"
+                                "</style>\n"
+                                '<div class="castle-xfade">\n'
+                                f'<img src="data:image/png;base64,{b64_prev}" alt="Previous castle state"/>\n'
+                                f'<img class="xfade-top" src="data:image/png;base64,{b64_new}" alt="Updated castle state"/>\n'
+                                "</div>",
+                                unsafe_allow_html=True,
+                            )
+                        else:
+                            st.image(painted_png, use_container_width=True)
+                    else:
+                        st.image(painted_png, use_container_width=True)
+                    st.session_state.bb_prev_blocks[bb_subject] = blocks
 
         with col_game:
             unseen_count = block_builder.count_unseen(bank)
